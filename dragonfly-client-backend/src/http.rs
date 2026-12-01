@@ -135,6 +135,9 @@ impl HTTP {
     /// The default capacity for temporary redirect cache.
     const DEFAULT_CACHE_TEMPORARY_REDIRECT_CAPACITY: usize = 1000;
 
+    /// The default timeout for connecting to the server.
+    const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
     /// Create a new HTTP backend.
     pub fn new(
         scheme: &str,
@@ -171,6 +174,7 @@ impl HTTP {
             .hickory_dns(enable_hickory_dns)
             .use_preconfigured_tls(client_config_builder)
             .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+            .connect_timeout(Self::DEFAULT_CONNECT_TIMEOUT)
             .tcp_keepalive(KEEP_ALIVE_INTERVAL)
             .tcp_nodelay(true)
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
@@ -239,6 +243,7 @@ impl HTTP {
                     .hickory_dns(enable_hickory_dns)
                     .use_preconfigured_tls(client_config_builder)
                     .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+                    .connect_timeout(Self::DEFAULT_CONNECT_TIMEOUT)
                     .tcp_keepalive(KEEP_ALIVE_INTERVAL)
                     .tcp_nodelay(true)
                     .redirect(reqwest::redirect::Policy::custom({
@@ -971,7 +976,7 @@ mod tests {
     use reqwest::StatusCode;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpSocket, TcpStream};
     use tokio::sync::Barrier;
     use tokio_rustls::rustls::ServerConfig;
     use tokio_rustls::TlsAcceptor;
@@ -1128,6 +1133,22 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
         });
 
         format!("http://{addr}")
+    }
+
+    async fn start_full_backlog_server() -> (String, TcpListener, Vec<TcpStream>) {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut streams = Vec::new();
+        while let Ok(Ok(stream)) =
+            tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(addr)).await
+        {
+            streams.push(stream);
+        }
+
+        (format!("http://{addr}"), listener, streams)
     }
 
     async fn start_counting_server(barrier: Option<Arc<Barrier>>) -> (String, Arc<AtomicUsize>) {
@@ -1680,6 +1701,36 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
             })
             .await;
         assert!(matches!(exists, Err(Error::ReqwestMiddlewareError(_))));
+    }
+
+    #[tokio::test]
+    async fn stat_fails_within_the_connect_timeout_when_the_server_does_not_accept() {
+        install_crypto_provider().unwrap();
+        let (url, _listener, _streams) = start_full_backlog_server().await;
+        let http = HTTP::new(HTTP_SCHEME, None, 0, true, Duration::from_secs(600), true).unwrap();
+
+        let started_at = Instant::now();
+        let stat = http
+            .stat(StatRequest {
+                task_id: "test".to_string(),
+                url: format!("{url}/file"),
+                http_header: Some(HeaderMap::new()),
+                timeout: Duration::from_secs(60),
+                client_cert: None,
+                object_storage: None,
+                hdfs: None,
+                hugging_face: None,
+                model_scope: None,
+                open_csg: None,
+            })
+            .await
+            .unwrap();
+        let elapsed = started_at.elapsed();
+        assert!(!stat.success);
+        assert!(
+            elapsed < HTTP::DEFAULT_CONNECT_TIMEOUT * 2,
+            "elapsed: {elapsed:?}"
+        );
     }
 
     #[tokio::test]
