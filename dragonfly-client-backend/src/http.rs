@@ -47,7 +47,8 @@
 
 use crate::{
     empty_body, Backend, Body, ExistsRequest, GetRequest, GetResponse, PutRequest, PutResponse,
-    StatRequest, StatResponse, DEFAULT_USER_AGENT, KEEP_ALIVE_INTERVAL, POOL_MAX_IDLE_PER_HOST,
+    StatRequest, StatResponse, DEFAULT_CONNECT_TIMEOUT, DEFAULT_USER_AGENT, KEEP_ALIVE_INTERVAL,
+    POOL_MAX_IDLE_PER_HOST,
 };
 use async_trait::async_trait;
 use dragonfly_api::common::v2::Range;
@@ -135,9 +136,6 @@ impl HTTP {
     /// The default capacity for temporary redirect cache.
     const DEFAULT_CACHE_TEMPORARY_REDIRECT_CAPACITY: usize = 1000;
 
-    /// The default timeout for connecting to the server.
-    const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
     /// Create a new HTTP backend.
     pub fn new(
         scheme: &str,
@@ -174,7 +172,7 @@ impl HTTP {
             .hickory_dns(enable_hickory_dns)
             .use_preconfigured_tls(client_config_builder)
             .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
-            .connect_timeout(Self::DEFAULT_CONNECT_TIMEOUT)
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
             .tcp_keepalive(KEEP_ALIVE_INTERVAL)
             .tcp_nodelay(true)
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
@@ -243,7 +241,7 @@ impl HTTP {
                     .hickory_dns(enable_hickory_dns)
                     .use_preconfigured_tls(client_config_builder)
                     .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
-                    .connect_timeout(Self::DEFAULT_CONNECT_TIMEOUT)
+                    .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
                     .tcp_keepalive(KEEP_ALIVE_INTERVAL)
                     .tcp_nodelay(true)
                     .redirect(reqwest::redirect::Policy::custom({
@@ -1728,7 +1726,7 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
         let elapsed = started_at.elapsed();
         assert!(!stat.success);
         assert!(
-            elapsed < HTTP::DEFAULT_CONNECT_TIMEOUT * 2,
+            elapsed < super::DEFAULT_CONNECT_TIMEOUT * 2,
             "elapsed: {elapsed:?}"
         );
     }
