@@ -47,6 +47,9 @@ pub mod opencsg;
 /// The max idle connections per host.
 const POOL_MAX_IDLE_PER_HOST: usize = 1024;
 
+/// The default timeout for connecting to the server.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The keep alive interval for TCP connection.
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(60);
 
