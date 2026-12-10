@@ -361,8 +361,21 @@ impl PieceCollector {
             );
         }
 
-        // Wait for all tasks to finish.
-        while let Some(message) = join_set.join_next().await {
+        // Wait for all tasks to finish, and abort them if the piece collector is interrupted.
+        loop {
+            let message = tokio::select! {
+                message = join_set.join_next() => message,
+                _ = collected_piece_tx.closed() => {
+                    info!("piece collector is interrupted, abort all tasks");
+                    join_set.shutdown().await;
+                    break;
+                }
+            };
+
+            let Some(message) = message else {
+                break;
+            };
+
             match message {
                 Ok((parent_id, result)) => {
                     match result {
@@ -668,8 +681,21 @@ impl PersistentPieceCollector {
             );
         }
 
-        // Wait for all tasks to finish.
-        while let Some(message) = join_set.join_next().await {
+        // Wait for all tasks to finish, and abort them if the piece collector is interrupted.
+        loop {
+            let message = tokio::select! {
+                message = join_set.join_next() => message,
+                _ = collected_piece_tx.closed() => {
+                    info!("persistent piece collector is interrupted, abort all tasks");
+                    join_set.shutdown().await;
+                    break;
+                }
+            };
+
+            let Some(message) = message else {
+                break;
+            };
+
             match message {
                 Ok((parent_id, result)) => {
                     match result {
@@ -978,8 +1004,21 @@ impl PersistentCachePieceCollector {
             );
         }
 
-        // Wait for all tasks to finish.
-        while let Some(message) = join_set.join_next().await {
+        // Wait for all tasks to finish, and abort them if the piece collector is interrupted.
+        loop {
+            let message = tokio::select! {
+                message = join_set.join_next() => message,
+                _ = collected_piece_tx.closed() => {
+                    info!("persistent cache piece collector is interrupted, abort all tasks");
+                    join_set.shutdown().await;
+                    break;
+                }
+            };
+
+            let Some(message) = message else {
+                break;
+            };
+
             match message {
                 Ok((parent_id, result)) => {
                     match result {
@@ -1019,5 +1058,89 @@ impl PersistentCachePieceCollector {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn collect_from_parents_returns_when_the_collector_is_interrupted() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let parent = CollectedParent {
+            id: "parent".to_string(),
+            host: Some(Host {
+                ip: "127.0.0.1".to_string(),
+                port: listener.local_addr().unwrap().port() as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        tokio::spawn(async move {
+            let mut streams = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                streams.push(stream);
+            }
+        });
+
+        let config = Arc::new(Config::default());
+        let parents = Arc::new(DashMap::from_iter([(parent.id.clone(), parent)]));
+        let interested_pieces = vec![metadata::Piece::default()];
+        let collected_pieces = Arc::new(DashMap::from_iter([(0, CollectedPiece::default())]));
+        let (collected_piece_tx, collected_piece_rx) = mpsc::channel(1);
+        drop(collected_piece_rx);
+
+        let results = vec![
+            timeout(
+                Duration::from_secs(1),
+                PieceCollector::collect_from_parents(
+                    config.clone(),
+                    "host",
+                    "task",
+                    parents.clone(),
+                    interested_pieces.clone(),
+                    collected_pieces.clone(),
+                    collected_piece_tx.clone(),
+                    config.download.collected_piece_timeout,
+                ),
+            )
+            .await,
+            timeout(
+                Duration::from_secs(1),
+                PersistentPieceCollector::collect_from_parents(
+                    config.clone(),
+                    "host",
+                    "task",
+                    parents.clone(),
+                    interested_pieces.clone(),
+                    collected_pieces.clone(),
+                    collected_piece_tx.clone(),
+                    config.download.collected_piece_timeout,
+                ),
+            )
+            .await,
+            timeout(
+                Duration::from_secs(1),
+                PersistentCachePieceCollector::collect_from_parents(
+                    config.clone(),
+                    "host",
+                    "task",
+                    parents.clone(),
+                    interested_pieces.clone(),
+                    collected_pieces.clone(),
+                    collected_piece_tx.clone(),
+                    config.download.collected_piece_timeout,
+                ),
+            )
+            .await,
+        ];
+
+        for result in results {
+            assert!(matches!(result, Ok(Ok(()))));
+        }
     }
 }
