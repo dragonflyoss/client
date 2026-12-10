@@ -52,6 +52,7 @@ use dragonfly_client_metric::{
     collect_stat_task_started_metrics, collect_update_task_failure_metrics,
     collect_update_task_started_metrics,
 };
+use dragonfly_client_storage::metadata::Piece;
 use dragonfly_client_util::{
     digest::{is_blob_url, is_manifest_digest_url, verify_file_digest, Digest},
     http::{hashmap_to_headermap, headermap_to_hashmap, parse_range_header},
@@ -249,6 +250,392 @@ pub struct DfdaemonUploadServerHandler {
 
     /// System interface for monitoring.
     system_monitor: Arc<SystemMonitor>,
+}
+
+/// The state of the task observed while syncing pieces to the peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncTaskState {
+    /// The task is still downloading.
+    InProgress,
+
+    /// The task has finished, and all its pieces have been persisted.
+    Finished,
+
+    /// The task has failed.
+    Failed,
+}
+
+/// The context of a sync pieces stream.
+struct SyncPiecesContext {
+    /// The id of the task to sync the pieces of.
+    task_id: String,
+
+    /// The numbers of the pieces the peer is interested in.
+    interested_piece_numbers: Vec<u32>,
+
+    /// The ip of the dfdaemon that serves the pieces.
+    host_ip: String,
+
+    /// The tcp port of the dfdaemon that serves the pieces.
+    tcp_port: i32,
+
+    /// The quic port of the dfdaemon that serves the pieces.
+    quic_port: i32,
+}
+
+/// The source of the task and piece metadata of a sync pieces stream.
+///
+/// The three sync pieces services read their metadata from different managers,
+/// so the stream loop reads it through this trait. It keeps the loop free of
+/// the storage and makes it testable without any of the managers.
+trait PieceSyncSource {
+    /// The response type of the stream.
+    type Response;
+
+    /// Returns the kind of the task, used in the error messages.
+    fn task_kind(&self) -> &'static str;
+
+    /// Returns the kind of the piece, used in the error messages.
+    fn piece_kind(&self) -> &'static str;
+
+    /// Returns the state of the task, or `None` if the task does not exist.
+    fn task_state(&self, task_id: &str) -> ClientResult<Option<SyncTaskState>>;
+
+    /// Returns the notifier of the in-flight piece, if the piece is in-flight.
+    fn in_flight_notifier(&self, task_id: &str, number: u32) -> Option<Arc<Notify>>;
+
+    /// Returns the metadata of the piece.
+    fn get_piece(&self, task_id: &str, number: u32) -> ClientResult<Option<Piece>>;
+
+    /// Builds the response of the finished piece.
+    fn build_response(
+        &self,
+        piece: &Piece,
+        host_ip: &str,
+        tcp_port: i32,
+        quic_port: i32,
+    ) -> Self::Response;
+}
+
+impl PieceSyncSource for Arc<task::Task> {
+    type Response = SyncPiecesResponse;
+
+    fn task_kind(&self) -> &'static str {
+        "task"
+    }
+
+    fn piece_kind(&self) -> &'static str {
+        "piece"
+    }
+
+    fn task_state(&self, task_id: &str) -> ClientResult<Option<SyncTaskState>> {
+        Ok(self.get(task_id)?.map(|task| {
+            if task.is_failed() {
+                SyncTaskState::Failed
+            } else if task.is_finished() {
+                SyncTaskState::Finished
+            } else {
+                SyncTaskState::InProgress
+            }
+        }))
+    }
+
+    fn in_flight_notifier(&self, task_id: &str, number: u32) -> Option<Arc<Notify>> {
+        self.piece
+            .in_flight_notifier(self.piece.id(task_id, number).as_str())
+    }
+
+    fn get_piece(&self, task_id: &str, number: u32) -> ClientResult<Option<Piece>> {
+        self.piece.get(self.piece.id(task_id, number).as_str())
+    }
+
+    fn build_response(
+        &self,
+        piece: &Piece,
+        host_ip: &str,
+        tcp_port: i32,
+        quic_port: i32,
+    ) -> Self::Response {
+        SyncPiecesResponse {
+            number: piece.number,
+            offset: piece.offset,
+            length: piece.length,
+            ip: host_ip.to_string(),
+            tcp_port: Some(tcp_port),
+            quic_port: Some(quic_port),
+        }
+    }
+}
+
+impl PieceSyncSource for Arc<persistent_task::PersistentTask> {
+    type Response = SyncPersistentPiecesResponse;
+
+    fn task_kind(&self) -> &'static str {
+        "persistent task"
+    }
+
+    fn piece_kind(&self) -> &'static str {
+        "persistent piece"
+    }
+
+    fn task_state(&self, task_id: &str) -> ClientResult<Option<SyncTaskState>> {
+        Ok(self.get(task_id)?.map(|task| {
+            if task.is_failed() {
+                SyncTaskState::Failed
+            } else if task.is_finished() {
+                SyncTaskState::Finished
+            } else {
+                SyncTaskState::InProgress
+            }
+        }))
+    }
+
+    fn in_flight_notifier(&self, task_id: &str, number: u32) -> Option<Arc<Notify>> {
+        self.piece
+            .in_flight_notifier(self.piece.persistent_id(task_id, number).as_str())
+    }
+
+    fn get_piece(&self, task_id: &str, number: u32) -> ClientResult<Option<Piece>> {
+        self.piece
+            .get(self.piece.persistent_id(task_id, number).as_str())
+    }
+
+    fn build_response(
+        &self,
+        piece: &Piece,
+        host_ip: &str,
+        tcp_port: i32,
+        quic_port: i32,
+    ) -> Self::Response {
+        SyncPersistentPiecesResponse {
+            number: piece.number,
+            offset: piece.offset,
+            length: piece.length,
+            ip: host_ip.to_string(),
+            tcp_port: Some(tcp_port),
+            quic_port: Some(quic_port),
+        }
+    }
+}
+
+impl PieceSyncSource for Arc<persistent_cache_task::PersistentCacheTask> {
+    type Response = SyncPersistentCachePiecesResponse;
+
+    fn task_kind(&self) -> &'static str {
+        "persistent cache task"
+    }
+
+    fn piece_kind(&self) -> &'static str {
+        "persistent cache piece"
+    }
+
+    fn task_state(&self, task_id: &str) -> ClientResult<Option<SyncTaskState>> {
+        Ok(self.get(task_id)?.map(|task| {
+            if task.is_failed() {
+                SyncTaskState::Failed
+            } else if task.is_finished() {
+                SyncTaskState::Finished
+            } else {
+                SyncTaskState::InProgress
+            }
+        }))
+    }
+
+    fn in_flight_notifier(&self, task_id: &str, number: u32) -> Option<Arc<Notify>> {
+        self.piece
+            .in_flight_notifier(self.piece.persistent_cache_id(task_id, number).as_str())
+    }
+
+    fn get_piece(&self, task_id: &str, number: u32) -> ClientResult<Option<Piece>> {
+        self.piece
+            .get(self.piece.persistent_cache_id(task_id, number).as_str())
+    }
+
+    fn build_response(
+        &self,
+        piece: &Piece,
+        host_ip: &str,
+        tcp_port: i32,
+        quic_port: i32,
+    ) -> Self::Response {
+        SyncPersistentCachePiecesResponse {
+            number: piece.number,
+            offset: piece.offset,
+            length: piece.length,
+            ip: host_ip.to_string(),
+            tcp_port: Some(tcp_port),
+            quic_port: Some(quic_port),
+        }
+    }
+}
+
+/// Sends an error status to the peer, tolerating a peer that already hung up.
+async fn send_stream_error<T>(out_stream_tx: &Sender<Result<T, Status>>, status: Status) {
+    if let Err(err) = out_stream_tx
+        .send_timeout(Err(status), super::REQUEST_TIMEOUT)
+        .await
+    {
+        error!("send error status to stream: {}", err);
+    }
+}
+
+/// Streams the metadata of the interested pieces to the peer.
+///
+/// The stream ends when the peer drops it, when the task failed or was deleted,
+/// when the task finished and its existing pieces were sent, or when all the
+/// interested pieces were finished.
+async fn sync_pieces_stream<S: PieceSyncSource + Send + Sync + 'static>(
+    source: S,
+    mut ctx: SyncPiecesContext,
+    out_stream_tx: Sender<Result<S::Response, Status>>,
+) {
+    loop {
+        // Stop syncing as soon as the client dropped the stream, otherwise the
+        // task would keep polling the storage until the process exits.
+        if out_stream_tx.is_closed() {
+            debug!(task_id = %ctx.task_id, "sync pieces stream closed by client");
+            return;
+        }
+
+        // Subscribe to the completion of the in-flight pieces before reading the
+        // storage, so a piece finishing between the read and the wait is not lost.
+        let notifiers: Vec<(u32, Arc<Notify>)> = ctx
+            .interested_piece_numbers
+            .iter()
+            .filter_map(|number| {
+                source
+                    .in_flight_notifier(ctx.task_id.as_str(), *number)
+                    .map(|notifier| (*number, notifier))
+            })
+            .collect();
+
+        let mut notifieds: Vec<(u32, _)> = notifiers
+            .iter()
+            .map(|(number, notifier)| {
+                let mut notified = Box::pin(notifier.notified());
+                notified.as_mut().enable();
+                (*number, notified)
+            })
+            .collect();
+
+        // Read the task on every iteration, so a task that failed, finished or
+        // was deleted after the stream started is observed.
+        let task_finished = match source.task_state(ctx.task_id.as_str()) {
+            Ok(Some(SyncTaskState::InProgress)) => false,
+            Ok(Some(SyncTaskState::Finished)) => true,
+            Ok(Some(SyncTaskState::Failed)) => {
+                error!("get {} {} failed", source.task_kind(), ctx.task_id);
+                send_stream_error(
+                    &out_stream_tx,
+                    Status::internal(format!("{} {} failed", source.task_kind(), ctx.task_id)),
+                )
+                .await;
+                return;
+            }
+            Ok(None) => {
+                error!("get {} {} not found", source.task_kind(), ctx.task_id);
+                send_stream_error(
+                    &out_stream_tx,
+                    Status::internal(format!("{} {} not found", source.task_kind(), ctx.task_id)),
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                error!("get {} {}: {}", source.task_kind(), ctx.task_id, err);
+                send_stream_error(&out_stream_tx, Status::internal(err.to_string())).await;
+                return;
+            }
+        };
+
+        let mut finished_piece_numbers = Vec::new();
+        for interested_piece_number in ctx.interested_piece_numbers.iter() {
+            let piece = match source.get_piece(ctx.task_id.as_str(), *interested_piece_number) {
+                Ok(Some(piece)) => piece,
+                Ok(None) => continue,
+                Err(err) => {
+                    error!(
+                        "send {} metadata {}-{}: {}",
+                        source.piece_kind(),
+                        ctx.task_id,
+                        interested_piece_number,
+                        err
+                    );
+                    send_stream_error(&out_stream_tx, Status::internal(err.to_string())).await;
+                    return;
+                }
+            };
+
+            if !piece.is_finished() {
+                continue;
+            }
+
+            if let Err(err) = out_stream_tx
+                .send_timeout(
+                    Ok(source.build_response(
+                        &piece,
+                        ctx.host_ip.as_str(),
+                        ctx.tcp_port,
+                        ctx.quic_port,
+                    )),
+                    super::REQUEST_TIMEOUT,
+                )
+                .await
+            {
+                error!(
+                    "send {} metadata {}-{} to stream: {}",
+                    source.piece_kind(),
+                    ctx.task_id,
+                    interested_piece_number,
+                    err
+                );
+                return;
+            }
+
+            finished_piece_numbers.push(piece.number);
+        }
+
+        // The pieces read above are all the pieces the task ever has once it
+        // finished, so there is nothing left to wait for.
+        if task_finished {
+            info!("all existing pieces have been sent");
+            return;
+        }
+
+        ctx.interested_piece_numbers
+            .retain(|number| !finished_piece_numbers.contains(number));
+
+        if ctx.interested_piece_numbers.is_empty() {
+            info!("all interested pieces have been finished");
+            return;
+        }
+
+        notifieds.retain(|(number, _)| ctx.interested_piece_numbers.contains(number));
+
+        // Wait for any of the in-flight pieces to complete, or fall back to the
+        // interval for the pieces whose download has not started. Stop waiting
+        // as soon as the client drops the stream.
+        if notifieds.is_empty() {
+            tokio::select! {
+                biased;
+                _ = out_stream_tx.closed() => {
+                    debug!(task_id = %ctx.task_id, "sync pieces stream closed by client");
+                    return;
+                }
+                _ = tokio::time::sleep(DEFAULT_WAIT_FOR_PIECE_FINISHED_INTERVAL) => {}
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = out_stream_tx.closed() => {
+                    debug!(task_id = %ctx.task_id, "sync pieces stream closed by client");
+                    return;
+                }
+                _ = select_all(notifieds.iter_mut().map(|(_, notified)| notified)) => {}
+                _ = tokio::time::sleep(DEFAULT_WAIT_FOR_PIECE_FINISHED_FALLBACK_INTERVAL) => {}
+            }
+        }
+    }
 }
 
 /// Dfdaemon upload server handler implements the dfdaemon upload grpc service.
@@ -1003,7 +1390,7 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
         debug!("sync pieces in upload server");
 
         // Get the interested piece numbers from the request.
-        let mut interested_piece_numbers = request.interested_piece_numbers.clone();
+        let interested_piece_numbers = request.interested_piece_numbers.clone();
 
         // Clone the task.
         let task_manager = self.task.clone();
@@ -1016,199 +1403,17 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
         // Initialize stream channel.
         let (out_stream_tx, out_stream_rx) = mpsc::channel(128);
         tokio::spawn(
-            async move {
-                loop {
-                    // Stop syncing as soon as the client has dropped the stream,
-                    // otherwise this task would keep polling the storage forever.
-                    if out_stream_tx.is_closed() {
-                        debug!("sync pieces stream closed by client");
-                        return;
-                    }
-
-                    // Subscribe to the completion of the in-flight interested pieces
-                    // before checking the local storage.
-                    let notifiers: Vec<(u32, Arc<Notify>)> = interested_piece_numbers
-                        .iter()
-                        .filter_map(|number| {
-                            task_manager
-                                .piece
-                                .in_flight_notifier(
-                                    task_manager.piece.id(task_id.as_str(), *number).as_str(),
-                                )
-                                .map(|notifier| (*number, notifier))
-                        })
-                        .collect();
-
-                    let mut notifieds: Vec<(u32, _)> = notifiers
-                        .iter()
-                        .map(|(number, notifier)| {
-                            let mut notified = Box::pin(notifier.notified());
-                            notified.as_mut().enable();
-                            (*number, notified)
-                        })
-                        .collect();
-
-                    // Re-read the task on every iteration, so that a task which failed,
-                    // finished or was deleted after the stream started is observed.
-                    let task = match task_manager.get(task_id.as_str()) {
-                        Ok(Some(task)) => {
-                            if task.is_failed() {
-                                error!("get task {} failed", task_id);
-                                out_stream_tx
-                                    .send_timeout(
-                                        Err(Status::internal(format!("task {task_id} failed"))),
-                                        super::REQUEST_TIMEOUT,
-                                    )
-                                    .await
-                                    .unwrap_or_else(|err| {
-                                        error!("send task {} failed to stream: {}", task_id, err);
-                                    });
-
-                                return;
-                            }
-
-                            task
-                        }
-                        Ok(None) => {
-                            error!("get task {} not found", task_id);
-                            out_stream_tx
-                                .send_timeout(
-                                    Err(Status::internal(format!("task {task_id} not found"))),
-                                    super::REQUEST_TIMEOUT,
-                                )
-                                .await
-                                .unwrap_or_else(|err| {
-                                    error!("send task {} not found to stream: {}", task_id, err);
-                                });
-
-                            return;
-                        }
-                        Err(err) => {
-                            error!("get task {}: {}", task_id, err);
-                            out_stream_tx
-                                .send_timeout(
-                                    Err(Status::internal(err.to_string())),
-                                    super::REQUEST_TIMEOUT,
-                                )
-                                .await
-                                .unwrap_or_else(|err| {
-                                    error!("send task {} to stream: {}", task_id, err);
-                                });
-
-                            return;
-                        }
-                    };
-
-                    let mut finished_piece_numbers = Vec::new();
-                    for interested_piece_number in interested_piece_numbers.iter() {
-                        let piece = match task_manager.piece.get(
-                            task_manager
-                                .piece
-                                .id(task_id.as_str(), *interested_piece_number)
-                                .as_str(),
-                        ) {
-                            Ok(Some(piece)) => piece,
-                            Ok(None) => continue,
-                            Err(err) => {
-                                error!(
-                                    "send piece metadata {}-{}: {}",
-                                    task_id, interested_piece_number, err
-                                );
-                                out_stream_tx
-                                    .send_timeout(
-                                        Err(Status::internal(err.to_string())),
-                                        super::REQUEST_TIMEOUT,
-                                    )
-                                    .await
-                                    .unwrap_or_else(|err| {
-                                        error!(
-                                            "send piece metadata {}-{} to stream: {}",
-                                            task_id, interested_piece_number, err
-                                        );
-                                    });
-
-                                drop(out_stream_tx);
-                                return;
-                            }
-                        };
-
-                        // Send the piece metadata to the stream.
-                        if piece.is_finished() {
-                            if let Err(err) = out_stream_tx
-                                .send_timeout(
-                                    Ok(SyncPiecesResponse {
-                                        number: piece.number,
-                                        offset: piece.offset,
-                                        length: piece.length,
-                                        ip: download_ip.clone(),
-                                        tcp_port: Some(download_tcp_port as i32),
-                                        quic_port: Some(download_quic_port as i32),
-                                    }),
-                                    super::REQUEST_TIMEOUT,
-                                )
-                                .await
-                            {
-                                error!(
-                                    "send piece metadata {}-{} to stream: {}",
-                                    task_id, interested_piece_number, err
-                                );
-
-                                drop(out_stream_tx);
-                                return;
-                            };
-
-                            // Add the finished piece number to the finished piece numbers.
-                            finished_piece_numbers.push(piece.number);
-                            continue;
-                        }
-                    }
-
-                    // If task is finished, no need to wait for downloads piece.
-                    if task.is_finished() {
-                        info!("all existing pieces have been sent");
-                        drop(out_stream_tx);
-                        return;
-                    }
-
-                    // Remove the finished piece numbers from the interested piece numbers.
-                    interested_piece_numbers
-                        .retain(|number| !finished_piece_numbers.contains(number));
-
-                    // If all the interested pieces are finished, return.
-                    if interested_piece_numbers.is_empty() {
-                        info!("all interested pieces have been finished");
-                        drop(out_stream_tx);
-                        return;
-                    }
-
-                    // Keep only the subscriptions of the remaining interested pieces.
-                    notifieds.retain(|(number, _)| interested_piece_numbers.contains(number));
-
-                    // Wait for any of the in-flight pieces to complete, or fall back
-                    // to the interval for the pieces whose download has not started.
-                    // Stop waiting as soon as the client drops the stream.
-                    if notifieds.is_empty() {
-                        tokio::select! {
-                            biased;
-                            _ = out_stream_tx.closed() => {
-                                debug!("sync pieces stream closed by client");
-                                return;
-                            }
-                            _ = tokio::time::sleep(DEFAULT_WAIT_FOR_PIECE_FINISHED_INTERVAL) => {}
-                        }
-                    } else {
-                        tokio::select! {
-                            biased;
-                            _ = out_stream_tx.closed() => {
-                                debug!("sync pieces stream closed by client");
-                                return;
-                            }
-                            _ = select_all(notifieds.iter_mut().map(|(_, notified)| notified)) => {}
-                            _ = tokio::time::sleep(DEFAULT_WAIT_FOR_PIECE_FINISHED_FALLBACK_INTERVAL) => {}
-                        }
-                    }
-                }
-            }
+            sync_pieces_stream(
+                task_manager,
+                SyncPiecesContext {
+                    task_id,
+                    interested_piece_numbers,
+                    host_ip: download_ip,
+                    tcp_port: download_tcp_port as i32,
+                    quic_port: download_quic_port as i32,
+                },
+                out_stream_tx,
+            )
             .in_current_span(),
         );
 
@@ -1796,7 +2001,7 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
         debug!("sync persistent pieces in upload server");
 
         // Get the interested piece numbers from the request.
-        let mut interested_piece_numbers = request.interested_piece_numbers.clone();
+        let interested_piece_numbers = request.interested_piece_numbers.clone();
 
         // Clone the persistent task.
         let persistent_task_manager = self.persistent_task.clone();
@@ -1809,220 +2014,17 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
         // Initialize stream channel.
         let (out_stream_tx, out_stream_rx) = mpsc::channel(128);
         tokio::spawn(
-            async move {
-                loop {
-                    // Stop syncing as soon as the client has dropped the stream,
-                    // otherwise this task would keep polling the storage forever.
-                    if out_stream_tx.is_closed() {
-                        debug!("sync persistent pieces stream closed by client");
-                        return;
-                    }
-
-                    // Subscribe to the completion of the in-flight interested pieces
-                    // before checking the local storage.
-                    let notifiers: Vec<(u32, Arc<Notify>)> = interested_piece_numbers
-                        .iter()
-                        .filter_map(|number| {
-                            persistent_task_manager
-                                .piece
-                                .in_flight_notifier(
-                                    persistent_task_manager
-                                        .piece
-                                        .persistent_id(task_id.as_str(), *number)
-                                        .as_str(),
-                                )
-                                .map(|notifier| (*number, notifier))
-                        })
-                        .collect();
-
-                    let mut notifieds: Vec<(u32, _)> = notifiers
-                        .iter()
-                        .map(|(number, notifier)| {
-                            let mut notified = Box::pin(notifier.notified());
-                            notified.as_mut().enable();
-                            (*number, notified)
-                        })
-                        .collect();
-
-                    // Re-read the task on every iteration, so that a task which failed,
-                    // finished or was deleted after the stream started is observed.
-                    let task = match persistent_task_manager.get(task_id.as_str()) {
-                        Ok(Some(task)) => {
-                            if task.is_failed() {
-                                error!("get persistent task {} failed", task_id);
-                                out_stream_tx
-                                    .send_timeout(
-                                        Err(Status::internal(format!(
-                                            "persistent task {task_id} failed"
-                                        ))),
-                                        super::REQUEST_TIMEOUT,
-                                    )
-                                    .await
-                                    .unwrap_or_else(|err| {
-                                        error!(
-                                            "send persistent task {} failed to stream: {}",
-                                            task_id, err
-                                        );
-                                    });
-
-                                return;
-                            }
-
-                            task
-                        }
-                        Ok(None) => {
-                            error!("get persistent task {} not found", task_id);
-                            out_stream_tx
-                                .send_timeout(
-                                    Err(Status::internal(format!(
-                                        "persistent task {task_id} not found"
-                                    ))),
-                                    super::REQUEST_TIMEOUT,
-                                )
-                                .await
-                                .unwrap_or_else(|err| {
-                                    error!(
-                                        "send persistent task {} not found to stream: {}",
-                                        task_id, err
-                                    );
-                                });
-
-                            return;
-                        }
-                        Err(err) => {
-                            error!("get persistent task {}: {}", task_id, err);
-                            out_stream_tx
-                                .send_timeout(
-                                    Err(Status::internal(err.to_string())),
-                                    super::REQUEST_TIMEOUT,
-                                )
-                                .await
-                                .unwrap_or_else(|err| {
-                                    error!("send persistent task {} to stream: {}", task_id, err);
-                                });
-
-                            return;
-                        }
-                    };
-
-                    let mut finished_piece_numbers = Vec::new();
-                    for interested_piece_number in interested_piece_numbers.iter() {
-                        let piece = match persistent_task_manager.piece.get(
-                            persistent_task_manager
-                                .piece
-                                .persistent_id(task_id.as_str(), *interested_piece_number)
-                                .as_str(),
-                        ) {
-                            Ok(Some(piece)) => piece,
-                            Ok(None) => continue,
-                            Err(err) => {
-                                error!(
-                                    "send persistent piece metadata {}-{}: {}",
-                                    task_id, interested_piece_number, err
-                                );
-                                out_stream_tx
-                                    .send_timeout(
-                                        Err(Status::internal(err.to_string())),
-                                        super::REQUEST_TIMEOUT,
-                                    )
-                                    .await
-                                    .unwrap_or_else(|err| {
-                                        error!(
-                                            "send persistent piece metadata {}-{} to stream: {}",
-                                            task_id, interested_piece_number, err
-                                        );
-                                    });
-
-                                drop(out_stream_tx);
-                                return;
-                            }
-                        };
-
-                        // Send the piece metadata to the stream.
-                        if piece.is_finished() {
-                            match out_stream_tx
-                                .send_timeout(
-                                    Ok(SyncPersistentPiecesResponse {
-                                        number: piece.number,
-                                        offset: piece.offset,
-                                        length: piece.length,
-                                        ip: download_ip.clone(),
-                                        tcp_port: Some(download_tcp_port as i32),
-                                        quic_port: Some(download_quic_port as i32),
-                                    }),
-                                    super::REQUEST_TIMEOUT,
-                                )
-                                .await
-                            {
-                                Ok(_) => {
-                                    info!(
-                                        "send persistent piece metadata {}-{}",
-                                        task_id, piece.number
-                                    );
-                                }
-                                Err(err) => {
-                                    error!(
-                                        "send persistent piece metadata {}-{} to stream: {}",
-                                        task_id, interested_piece_number, err
-                                    );
-
-                                    drop(out_stream_tx);
-                                    return;
-                                }
-                            }
-
-                            // Add the finished piece number to the finished piece numbers.
-                            finished_piece_numbers.push(piece.number);
-                            continue;
-                        }
-                    }
-
-                    // If task is finished, no need to wait for downloads piece.
-                    if task.is_finished() {
-                        info!("all existing pieces have been sent");
-                        drop(out_stream_tx);
-                        return;
-                    }
-
-                    // Remove the finished piece numbers from the interested piece numbers.
-                    interested_piece_numbers
-                        .retain(|number| !finished_piece_numbers.contains(number));
-
-                    // If all the interested pieces are finished, return.
-                    if interested_piece_numbers.is_empty() {
-                        info!("all interested pieces have been finished");
-                        drop(out_stream_tx);
-                        return;
-                    }
-
-                    // Keep only the subscriptions of the remaining interested pieces.
-                    notifieds.retain(|(number, _)| interested_piece_numbers.contains(number));
-
-                    // Wait for any of the in-flight pieces to complete, or fall back
-                    // to the interval for the pieces whose download has not started.
-                    // Stop waiting as soon as the client drops the stream.
-                    if notifieds.is_empty() {
-                        tokio::select! {
-                            biased;
-                            _ = out_stream_tx.closed() => {
-                                debug!("sync persistent pieces stream closed by client");
-                                return;
-                            }
-                            _ = tokio::time::sleep(DEFAULT_WAIT_FOR_PIECE_FINISHED_INTERVAL) => {}
-                        }
-                    } else {
-                        tokio::select! {
-                            biased;
-                            _ = out_stream_tx.closed() => {
-                                debug!("sync persistent pieces stream closed by client");
-                                return;
-                            }
-                            _ = select_all(notifieds.iter_mut().map(|(_, notified)| notified)) => {}
-                            _ = tokio::time::sleep(DEFAULT_WAIT_FOR_PIECE_FINISHED_FALLBACK_INTERVAL) => {}
-                        }
-                    }
-                }
-            }
+            sync_pieces_stream(
+                persistent_task_manager,
+                SyncPiecesContext {
+                    task_id,
+                    interested_piece_numbers,
+                    host_ip: download_ip,
+                    tcp_port: download_tcp_port as i32,
+                    quic_port: download_quic_port as i32,
+                },
+                out_stream_tx,
+            )
             .in_current_span(),
         );
 
@@ -2431,7 +2433,7 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
         debug!("sync persistent cache pieces in upload server");
 
         // Get the interested piece numbers from the request.
-        let mut interested_piece_numbers = request.interested_piece_numbers.clone();
+        let interested_piece_numbers = request.interested_piece_numbers.clone();
 
         // Clone the persistent cache task.
         let persistent_cache_task_manager = self.persistent_cache_task.clone();
@@ -2444,214 +2446,17 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
         // Initialize stream channel.
         let (out_stream_tx, out_stream_rx) = mpsc::channel(128);
         tokio::spawn(
-            async move {
-                loop {
-                    // Stop syncing as soon as the client has dropped the stream,
-                    // otherwise this task would keep polling the storage forever.
-                    if out_stream_tx.is_closed() {
-                        debug!("sync persistent cache pieces stream closed by client");
-                        return;
-                    }
-
-                    // Subscribe to the completion of the in-flight interested pieces
-                    // before checking the local storage.
-                    let notifiers: Vec<(u32, Arc<Notify>)> = interested_piece_numbers
-                        .iter()
-                        .filter_map(|number| {
-                            persistent_cache_task_manager
-                                .piece
-                                .in_flight_notifier(
-                                    persistent_cache_task_manager
-                                        .piece
-                                        .persistent_cache_id(task_id.as_str(), *number)
-                                        .as_str(),
-                                )
-                                .map(|notifier| (*number, notifier))
-                        })
-                        .collect();
-
-                    let mut notifieds: Vec<(u32, _)> = notifiers
-                        .iter()
-                        .map(|(number, notifier)| {
-                            let mut notified = Box::pin(notifier.notified());
-                            notified.as_mut().enable();
-                            (*number, notified)
-                        })
-                        .collect();
-
-                    // Re-read the task on every iteration, so that a task which failed,
-                    // finished or was deleted after the stream started is observed.
-                    let task = match persistent_cache_task_manager.get(task_id.as_str()) {
-                        Ok(Some(task)) => {
-                            if task.is_failed() {
-                                error!("get persistent cache task {} failed", task_id);
-                                out_stream_tx
-                                    .send_timeout(
-                                        Err(Status::internal(format!(
-                                            "persistent cache task {task_id} failed"
-                                        ))),
-                                        super::REQUEST_TIMEOUT,
-                                    )
-                                    .await
-                                    .unwrap_or_else(|err| {
-                                        error!(
-                                            "send persistent cache task {} failed to stream: {}",
-                                            task_id, err
-                                        );
-                                    });
-
-                                return;
-                            }
-
-                            task
-                        }
-                        Ok(None) => {
-                            error!("get persistent cache task {} not found", task_id);
-                            out_stream_tx
-                                .send_timeout(
-                                    Err(Status::internal(format!(
-                                        "persistent cache task {task_id} not found"
-                                    ))),
-                                    super::REQUEST_TIMEOUT,
-                                )
-                                .await
-                                .unwrap_or_else(|err| {
-                                    error!(
-                                        "send persistent cache task {} not found to stream: {}",
-                                        task_id, err
-                                    );
-                                });
-
-                            return;
-                        }
-                        Err(err) => {
-                            error!("get persistent cache task {}: {}", task_id, err);
-                            out_stream_tx
-                                .send_timeout(
-                                    Err(Status::internal(err.to_string())),
-                                    super::REQUEST_TIMEOUT,
-                                )
-                                .await
-                                .unwrap_or_else(|err| {
-                                    error!(
-                                        "send persistent cache task {} to stream: {}",
-                                        task_id, err
-                                    );
-                                });
-
-                            return;
-                        }
-                    };
-
-                    let mut finished_piece_numbers = Vec::new();
-                    for interested_piece_number in interested_piece_numbers.iter() {
-                        let piece = match persistent_cache_task_manager.piece.get(
-                            persistent_cache_task_manager
-                                .piece
-                                .persistent_cache_id(task_id.as_str(), *interested_piece_number)
-                                .as_str(),
-                        ) {
-                            Ok(Some(piece)) => piece,
-                            Ok(None) => continue,
-                            Err(err) => {
-                                error!(
-                                    "send persistent cache piece metadata {}-{}: {}",
-                                    task_id, interested_piece_number, err
-                                );
-                                out_stream_tx
-                                    .send_timeout(Err(Status::internal(err.to_string())), super::REQUEST_TIMEOUT)
-                                    .await
-                                    .unwrap_or_else(|err| {
-                                        error!(
-                                            "send persistent cache piece metadata {}-{} to stream: {}",
-                                            task_id, interested_piece_number, err
-                                        );
-                                    });
-
-                                drop(out_stream_tx);
-                                return;
-                            }
-                        };
-
-                        // Send the piece metadata to the stream.
-                        if piece.is_finished() {
-                            match out_stream_tx
-                                .send_timeout(Ok(SyncPersistentCachePiecesResponse {
-                                    number: piece.number,
-                                    offset: piece.offset,
-                                    length: piece.length,
-                                    ip: download_ip.clone(),
-                                    tcp_port: Some(download_tcp_port as i32),
-                                    quic_port: Some(download_quic_port as i32),
-                                }), super::REQUEST_TIMEOUT)
-                                .await
-                            {
-                                Ok(_) => {
-                                    info!("send persistent cache piece metadata {}-{}", task_id, piece.number);
-                                }
-                                Err(err) => {
-                                    error!(
-                                        "send persistent cache piece metadata {}-{} to stream: {}",
-                                        task_id, interested_piece_number, err
-                                    );
-
-                                    drop(out_stream_tx);
-                                    return;
-                                }
-                            }
-
-                            // Add the finished piece number to the finished piece numbers.
-                            finished_piece_numbers.push(piece.number);
-                            continue;
-                        }
-                    }
-
-                    // If task is finished, no need to wait for downloads piece.
-                    if task.is_finished() {
-                        info!("all existing pieces have been sent");
-                        drop(out_stream_tx);
-                        return;
-                    }
-
-                    // Remove the finished piece numbers from the interested piece numbers.
-                    interested_piece_numbers
-                        .retain(|number| !finished_piece_numbers.contains(number));
-
-                    // If all the interested pieces are finished, return.
-                    if interested_piece_numbers.is_empty() {
-                        info!("all interested pieces have been finished");
-                        drop(out_stream_tx);
-                        return;
-                    }
-
-                    // Keep only the subscriptions of the remaining interested pieces.
-                    notifieds.retain(|(number, _)| interested_piece_numbers.contains(number));
-
-                    // Wait for any of the in-flight pieces to complete, or fall back
-                    // to the interval for the pieces whose download has not started.
-                    // Stop waiting as soon as the client drops the stream.
-                    if notifieds.is_empty() {
-                        tokio::select! {
-                            biased;
-                            _ = out_stream_tx.closed() => {
-                                debug!("sync persistent cache pieces stream closed by client");
-                                return;
-                            }
-                            _ = tokio::time::sleep(DEFAULT_WAIT_FOR_PIECE_FINISHED_INTERVAL) => {}
-                        }
-                    } else {
-                        tokio::select! {
-                            biased;
-                            _ = out_stream_tx.closed() => {
-                                debug!("sync persistent cache pieces stream closed by client");
-                                return;
-                            }
-                            _ = select_all(notifieds.iter_mut().map(|(_, notified)| notified)) => {}
-                            _ = tokio::time::sleep(DEFAULT_WAIT_FOR_PIECE_FINISHED_FALLBACK_INTERVAL) => {}
-                        }
-                    }
-                }
-            }
+            sync_pieces_stream(
+                persistent_cache_task_manager,
+                SyncPiecesContext {
+                    task_id,
+                    interested_piece_numbers,
+                    host_ip: download_ip,
+                    tcp_port: download_tcp_port as i32,
+                    quic_port: download_quic_port as i32,
+                },
+                out_stream_tx,
+            )
             .in_current_span(),
         );
 
@@ -3018,5 +2823,228 @@ impl DfdaemonUploadClient {
         let mut request = tonic::Request::new(request);
         request.set_timeout(super::REQUEST_TIMEOUT);
         request
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tonic::Code;
+
+    struct FakeSyncSource {
+        state: Option<SyncTaskState>,
+        piece: Option<Piece>,
+        notifier: Option<Arc<Notify>>,
+        scans: mpsc::UnboundedSender<()>,
+    }
+
+    impl FakeSyncSource {
+        fn new(
+            state: Option<SyncTaskState>,
+            piece: Option<Piece>,
+            notifier: Option<Arc<Notify>>,
+        ) -> (Self, mpsc::UnboundedReceiver<()>) {
+            let (scans, scans_rx) = mpsc::unbounded_channel();
+            (
+                Self {
+                    state,
+                    piece,
+                    notifier,
+                    scans,
+                },
+                scans_rx,
+            )
+        }
+    }
+
+    impl PieceSyncSource for FakeSyncSource {
+        type Response = SyncPiecesResponse;
+
+        fn task_kind(&self) -> &'static str {
+            "task"
+        }
+
+        fn piece_kind(&self) -> &'static str {
+            "piece"
+        }
+
+        fn task_state(&self, _task_id: &str) -> ClientResult<Option<SyncTaskState>> {
+            Ok(self.state)
+        }
+
+        fn in_flight_notifier(&self, _task_id: &str, _number: u32) -> Option<Arc<Notify>> {
+            self.notifier.clone()
+        }
+
+        fn get_piece(&self, _task_id: &str, _number: u32) -> ClientResult<Option<Piece>> {
+            let _ = self.scans.send(());
+            Ok(self.piece.clone())
+        }
+
+        fn build_response(
+            &self,
+            piece: &Piece,
+            host_ip: &str,
+            tcp_port: i32,
+            quic_port: i32,
+        ) -> Self::Response {
+            SyncPiecesResponse {
+                number: piece.number,
+                offset: piece.offset,
+                length: piece.length,
+                ip: host_ip.to_string(),
+                tcp_port: Some(tcp_port),
+                quic_port: Some(quic_port),
+            }
+        }
+    }
+
+    fn finished_piece(number: u32) -> Piece {
+        Piece {
+            number,
+            offset: u64::from(number) * 4096,
+            length: 4096,
+            finished_at: Some(chrono::Utc::now().naive_utc()),
+            ..Default::default()
+        }
+    }
+
+    fn context(interested_piece_numbers: Vec<u32>) -> SyncPiecesContext {
+        SyncPiecesContext {
+            task_id: "task-1".to_string(),
+            interested_piece_numbers,
+            host_ip: "127.0.0.1".to_string(),
+            tcp_port: 65000,
+            quic_port: 65001,
+        }
+    }
+
+    async fn next_message(
+        out_stream_rx: &mut mpsc::Receiver<Result<SyncPiecesResponse, Status>>,
+    ) -> Option<Result<SyncPiecesResponse, Status>> {
+        tokio::time::timeout(Duration::from_secs(1), out_stream_rx.recv())
+            .await
+            .expect("the stream should respond")
+    }
+
+    async fn wait_exit(stream: tokio::task::JoinHandle<()>) {
+        tokio::time::timeout(Duration::from_secs(1), stream)
+            .await
+            .expect("the stream should exit")
+            .expect("the stream should not panic");
+    }
+
+    #[tokio::test]
+    async fn sync_pieces_stream_exits_when_the_client_drops_before_the_first_poll() {
+        let (source, _scans) = FakeSyncSource::new(Some(SyncTaskState::InProgress), None, None);
+        let (out_stream_tx, out_stream_rx) = mpsc::channel(128);
+        let stream = tokio::spawn(sync_pieces_stream(source, context(vec![0]), out_stream_tx));
+        drop(out_stream_rx);
+
+        wait_exit(stream).await;
+    }
+
+    #[tokio::test]
+    async fn sync_pieces_stream_exits_when_the_client_drops_while_waiting() {
+        let (source, mut scans) = FakeSyncSource::new(Some(SyncTaskState::InProgress), None, None);
+        let (out_stream_tx, out_stream_rx) = mpsc::channel(128);
+        let stream = tokio::spawn(sync_pieces_stream(source, context(vec![0]), out_stream_tx));
+
+        tokio::time::timeout(Duration::from_secs(1), scans.recv())
+            .await
+            .expect("the stream should check the interested pieces")
+            .expect("the scan channel should be open");
+
+        drop(out_stream_rx);
+        wait_exit(stream).await;
+    }
+
+    #[tokio::test]
+    async fn sync_pieces_stream_exits_when_the_client_drops_while_waiting_for_a_notifier() {
+        let notifier = Arc::new(Notify::new());
+        let (source, mut scans) =
+            FakeSyncSource::new(Some(SyncTaskState::InProgress), None, Some(notifier));
+        let (out_stream_tx, out_stream_rx) = mpsc::channel(128);
+        let stream = tokio::spawn(sync_pieces_stream(source, context(vec![0]), out_stream_tx));
+
+        tokio::time::timeout(Duration::from_secs(1), scans.recv())
+            .await
+            .expect("the stream should check the interested pieces")
+            .expect("the scan channel should be open");
+
+        drop(out_stream_rx);
+        wait_exit(stream).await;
+    }
+
+    #[tokio::test]
+    async fn sync_pieces_stream_sends_the_finished_pieces_then_stops() {
+        let (source, _scans) = FakeSyncSource::new(
+            Some(SyncTaskState::InProgress),
+            Some(finished_piece(0)),
+            None,
+        );
+        let (out_stream_tx, mut out_stream_rx) = mpsc::channel(128);
+        let stream = tokio::spawn(sync_pieces_stream(source, context(vec![0]), out_stream_tx));
+
+        let response = next_message(&mut out_stream_rx)
+            .await
+            .expect("the finished piece should be sent")
+            .expect("the finished piece should be sent without error");
+        assert_eq!(response.number, 0);
+        assert_eq!(response.length, 4096);
+
+        assert!(next_message(&mut out_stream_rx).await.is_none());
+        wait_exit(stream).await;
+    }
+
+    #[tokio::test]
+    async fn sync_pieces_stream_sends_the_existing_pieces_when_the_task_finished() {
+        let (source, _scans) =
+            FakeSyncSource::new(Some(SyncTaskState::Finished), Some(finished_piece(0)), None);
+        let (out_stream_tx, mut out_stream_rx) = mpsc::channel(128);
+        let stream = tokio::spawn(sync_pieces_stream(source, context(vec![0]), out_stream_tx));
+
+        let response = next_message(&mut out_stream_rx)
+            .await
+            .expect("the existing piece should be sent")
+            .expect("the existing piece should be sent without error");
+        assert_eq!(response.number, 0);
+
+        assert!(next_message(&mut out_stream_rx).await.is_none());
+        wait_exit(stream).await;
+    }
+
+    #[tokio::test]
+    async fn sync_pieces_stream_stops_when_the_task_failed() {
+        let (source, _scans) = FakeSyncSource::new(Some(SyncTaskState::Failed), None, None);
+        let (out_stream_tx, mut out_stream_rx) = mpsc::channel(128);
+        let stream = tokio::spawn(sync_pieces_stream(source, context(vec![0]), out_stream_tx));
+
+        let status = next_message(&mut out_stream_rx)
+            .await
+            .expect("the failure should be sent")
+            .expect_err("the failure should be reported as an error");
+        assert_eq!(status.code(), Code::Internal);
+        assert!(status.message().contains("failed"));
+
+        assert!(next_message(&mut out_stream_rx).await.is_none());
+        wait_exit(stream).await;
+    }
+
+    #[tokio::test]
+    async fn sync_pieces_stream_stops_when_the_task_was_deleted() {
+        let (source, _scans) = FakeSyncSource::new(None, None, None);
+        let (out_stream_tx, mut out_stream_rx) = mpsc::channel(128);
+        let stream = tokio::spawn(sync_pieces_stream(source, context(vec![0]), out_stream_tx));
+
+        let status = next_message(&mut out_stream_rx)
+            .await
+            .expect("the missing task should be sent")
+            .expect_err("the missing task should be reported as an error");
+        assert_eq!(status.code(), Code::Internal);
+        assert!(status.message().contains("not found"));
+
+        assert!(next_message(&mut out_stream_rx).await.is_none());
+        wait_exit(stream).await;
     }
 }
