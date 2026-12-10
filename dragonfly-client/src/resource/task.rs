@@ -69,6 +69,7 @@ use tokio::sync::{
 };
 use tokio::task::JoinSet;
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
+use tokio_util::sync::CancellationToken;
 use tonic::{Request, Status};
 use tracing::{debug, error, info, instrument, warn, Instrument};
 
@@ -1306,7 +1307,7 @@ impl Task {
 
         // Initialize the interrupt. If download from parent failed with scheduler or download
         // progress, interrupt the collector and return the finished pieces.
-        let interrupt = Arc::new(AtomicBool::new(false));
+        let interrupt = CancellationToken::new();
 
         // Initialize the finished pieces.
         let finished_pieces = Arc::new(Mutex::new(Vec::new()));
@@ -1317,13 +1318,21 @@ impl Task {
             self.config.download.concurrent_piece_count as usize,
         ));
 
-        while let Some(collect_piece) = piece_collector_rx.recv().await {
-            if interrupt.load(Ordering::SeqCst) {
-                // If the interrupt is true, break the collector loop.
-                debug!("interrupt the piece collector");
-                drop(piece_collector_rx);
+        loop {
+            // Break the collector loop once the download is interrupted.
+            let collect_piece = tokio::select! {
+                biased;
+                _ = interrupt.cancelled() => {
+                    debug!("interrupt the piece collector");
+                    drop(piece_collector_rx);
+                    break;
+                }
+                collect_piece = piece_collector_rx.recv() => collect_piece,
+            };
+
+            let Some(collect_piece) = collect_piece else {
                 break;
-            }
+            };
 
             async fn download_from_parent(
                 task_id: String,
@@ -1336,7 +1345,7 @@ impl Task {
                 piece_manager: Arc<piece::Piece>,
                 download_progress_tx: Sender<Result<DownloadTaskResponse, Status>>,
                 in_stream_tx: Sender<AnnouncePeerRequest>,
-                interrupt: Arc<AtomicBool>,
+                interrupt: CancellationToken,
                 finished_pieces: Arc<Mutex<Vec<metadata::Piece>>>,
                 is_prefetch: bool,
                 need_piece_content: bool,
@@ -1450,13 +1459,13 @@ impl Task {
                         .await
                         .inspect_err(|err| {
                             error!("read piece {} failed: {:?}", piece_id, err);
-                            interrupt.store(true, Ordering::SeqCst);
+                            interrupt.cancel();
                         })?;
 
                     let mut content = vec![0; metadata.length as usize];
                     reader.read_exact(&mut content).await.inspect_err(|err| {
                         error!("read piece {} failed: {:?}", piece_id, err);
-                        interrupt.store(true, Ordering::SeqCst);
+                        interrupt.cancel();
                     })?;
 
                     let piece = Piece {
@@ -1487,7 +1496,7 @@ impl Task {
                                 piece_id, err
                             );
 
-                            interrupt.store(true, Ordering::SeqCst);
+                            interrupt.cancel();
                             err
                         })?;
                 } else {
@@ -1511,7 +1520,7 @@ impl Task {
                                 piece_id, err
                             );
 
-                            interrupt.store(true, Ordering::SeqCst);
+                            interrupt.cancel();
                         });
                 }
 
@@ -1537,7 +1546,7 @@ impl Task {
                             piece_id, err
                         );
 
-                        interrupt.store(true, Ordering::SeqCst);
+                        interrupt.cancel();
                     });
 
                 debug!(
