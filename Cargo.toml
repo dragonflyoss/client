@@ -139,6 +139,7 @@ url = "2.5.4"
 uuid = { version = "1.20", features = ["v4"] }
 validator = { version = "0.16", features = ["derive"] }
 vortex-protocol = "0.2.0"
+x509-parser = "0.15.1"
 
 [profile.bench]
 debug = true
