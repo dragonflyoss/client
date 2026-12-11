@@ -639,6 +639,22 @@ fn register_custom_metrics() {
         .expect("metric can be registered");
 
     REGISTRY
+        .register(Box::new(UPLOAD_TASK_COUNT.clone()))
+        .expect("metric can be registered");
+
+    REGISTRY
+        .register(Box::new(UPLOAD_TASK_FAILURE_COUNT.clone()))
+        .expect("metric can be registered");
+
+    REGISTRY
+        .register(Box::new(CONCURRENT_UPLOAD_TASK_GAUGE.clone()))
+        .expect("metric can be registered");
+
+    REGISTRY
+        .register(Box::new(UPLOAD_TASK_DURATION.clone()))
+        .expect("metric can be registered");
+
+    REGISTRY
         .register(Box::new(DOWNLOAD_TASK_COUNT.clone()))
         .expect("metric can be registered");
 
@@ -723,6 +739,14 @@ fn register_custom_metrics() {
         .expect("metric can be registered");
 
     REGISTRY
+        .register(Box::new(STAT_LOCAL_TASK_COUNT.clone()))
+        .expect("metric can be registered");
+
+    REGISTRY
+        .register(Box::new(STAT_LOCAL_TASK_FAILURE_COUNT.clone()))
+        .expect("metric can be registered");
+
+    REGISTRY
         .register(Box::new(LIST_LOCAL_TASKS_COUNT.clone()))
         .expect("metric can be registered");
 
@@ -782,6 +806,10 @@ fn register_custom_metrics() {
 /// Resets all custom metrics.
 fn reset_custom_metrics() {
     VERSION_GAUGE.reset();
+    UPLOAD_TASK_COUNT.reset();
+    UPLOAD_TASK_FAILURE_COUNT.reset();
+    CONCURRENT_UPLOAD_TASK_GAUGE.reset();
+    UPLOAD_TASK_DURATION.reset();
     DOWNLOAD_TASK_COUNT.reset();
     DOWNLOAD_TASK_FAILURE_COUNT.reset();
     PREFETCH_TASK_COUNT.reset();
@@ -803,6 +831,8 @@ fn reset_custom_metrics() {
     UPDATE_TASK_FAILURE_COUNT.reset();
     STAT_TASK_COUNT.reset();
     STAT_TASK_FAILURE_COUNT.reset();
+    STAT_LOCAL_TASK_COUNT.reset();
+    STAT_LOCAL_TASK_FAILURE_COUNT.reset();
     LIST_LOCAL_TASKS_COUNT.reset();
     LIST_LOCAL_TASKS_FAILURE_COUNT.reset();
     LIST_TASK_ENTRIES_COUNT.reset();
@@ -815,6 +845,8 @@ fn reset_custom_metrics() {
     DELETE_HOST_FAILURE_COUNT.reset();
     DISK_SPACE.reset();
     DISK_USAGE_SPACE.reset();
+    DOWNLOAD_TASK_BLOCKED_COUNT.reset();
+    UPLOAD_TASK_BLOCKED_COUNT.reset();
 }
 
 /// Represents the size of the task.
@@ -2001,6 +2033,35 @@ mod tests {
                 .map(|value| value.to_str().unwrap());
             assert_eq!(response.status(), expected_status);
             assert_eq!(content_type, expected_content_type);
+        }
+    }
+
+    #[test]
+    fn register_custom_metrics_exposes_upload_and_stat_local_task_metrics() {
+        register_custom_metrics();
+
+        let (tag, app) = ("register-test-tag", "register-test-app");
+        collect_upload_task_started_metrics(99, tag, app);
+        collect_upload_task_finished_metrics(99, tag, app, 1024, Duration::from_millis(10));
+        collect_upload_task_failure_metrics(99, tag, app);
+        collect_stat_local_task_started_metrics(99);
+        collect_stat_local_task_failure_metrics(99);
+
+        let gathered = REGISTRY.gather();
+        let names: Vec<&str> = gathered.iter().map(|family| family.get_name()).collect();
+
+        for expected in [
+            "dragonfly_client_upload_task_total",
+            "dragonfly_client_upload_task_failure_total",
+            "dragonfly_client_concurrent_upload_task_total",
+            "dragonfly_client_upload_task_duration_milliseconds",
+            "dragonfly_client_stat_local_task_total",
+            "dragonfly_client_stat_local_task_failure_total",
+        ] {
+            assert!(
+                names.contains(&expected),
+                "expected metric {expected} to be registered"
+            );
         }
     }
 }
