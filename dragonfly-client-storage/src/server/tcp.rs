@@ -105,6 +105,7 @@ impl TCPServer {
             Type::STREAM,
             Some(Protocol::TCP),
         )?;
+        socket.set_reuse_address(true)?;
         socket.set_tcp_nodelay(true)?;
         socket.set_nonblocking(true)?;
         socket.set_tcp_keepalive(
@@ -966,6 +967,48 @@ mod tests {
 
         drop(client);
         assert!(server.await.unwrap().is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn run_binds_while_a_closed_connection_of_the_previous_server_lingers() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+
+        for _ in 0..2 {
+            let handler = handler(temp_dir.path()).await;
+            let shutdown = shutdown::Shutdown::new();
+            let (shutdown_complete_tx, _shutdown_complete_rx) = mpsc::unbounded_channel();
+            let mut server = TCPServer::new(
+                Arc::new(Config::default()),
+                addr,
+                handler.id_generator,
+                handler.storage,
+                handler.upload_bandwidth_limiter,
+                shutdown.clone(),
+                shutdown_complete_tx,
+            );
+            let server = tokio::spawn(async move { server.run().await });
+
+            let mut stream = loop {
+                match TcpStream::connect(addr).await {
+                    Ok(stream) => break stream,
+                    Err(_) if !server.is_finished() => {
+                        tokio::time::sleep(Duration::from_millis(10)).await
+                    }
+                    Err(_) => panic!("{:?}", server.await.unwrap()),
+                }
+            };
+            stream.write_all(&[0xFF; HEADER_SIZE]).await.unwrap();
+            stream.read_to_end(&mut Vec::new()).await.unwrap();
+            drop(stream);
+
+            shutdown.trigger();
+            assert!(server.await.unwrap().is_ok());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
