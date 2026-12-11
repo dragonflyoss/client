@@ -105,9 +105,6 @@ impl TCPServer {
             Type::STREAM,
             Some(Protocol::TCP),
         )?;
-        // The server closes idle connections first, so they stay in TIME_WAIT on the
-        // server port after it exits. Without SO_REUSEADDR, a restarted dfdaemon on the
-        // same host network fails to bind until they expire.
         socket.set_reuse_address(true)?;
         socket.set_tcp_nodelay(true)?;
         socket.set_nonblocking(true)?;
@@ -975,7 +972,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn run_binds_while_a_closed_connection_of_the_previous_server_lingers() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .await
             .unwrap()
             .local_addr()
             .unwrap();
@@ -995,20 +993,17 @@ mod tests {
             );
             let server = tokio::spawn(async move { server.run().await });
 
-            // An invalid header makes the server close the connection first, which
-            // leaves the connection in TIME_WAIT on the server port.
             let mut stream = loop {
                 match TcpStream::connect(addr).await {
                     Ok(stream) => break stream,
                     Err(_) if !server.is_finished() => {
                         tokio::time::sleep(Duration::from_millis(10)).await
                     }
-                    Err(err) => panic!("{err}, server: {:?}", server.await.unwrap()),
+                    Err(_) => panic!("{:?}", server.await.unwrap()),
                 }
             };
             stream.write_all(&[0xFF; HEADER_SIZE]).await.unwrap();
-            let mut received = Vec::new();
-            stream.read_to_end(&mut received).await.unwrap();
+            stream.read_to_end(&mut Vec::new()).await.unwrap();
             drop(stream);
 
             shutdown.trigger();
