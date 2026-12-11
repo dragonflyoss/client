@@ -167,9 +167,6 @@ pub fn generate_self_signed_certs_by_ca_cert(
     drop(cache);
 
     // Sign certificate with CA certificate by given subject alternative names.
-    // The Authority Key Identifier links the certificate to the CA's Subject Key
-    // Identifier, and strict verifiers such as Python 3.13's default context and
-    // OpenSSL with -x509_strict reject certificates without it.
     let mut params = CertificateParams::new(subject_alt_names);
     params.use_authority_key_identifier_extension = true;
     let cert = Certificate::from_params(params).or_err(ErrorType::CertificateError)?;
@@ -258,6 +255,10 @@ mod tests {
     use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
     use std::io::Write;
     use tempfile::NamedTempFile;
+    use x509_parser::extensions::ParsedExtension;
+    use x509_parser::oid_registry::{
+        OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER, OID_X509_EXT_SUBJECT_KEY_IDENTIFIER,
+    };
 
     const SERVER_CERT: &str = r#"""
 -----BEGIN CERTIFICATE-----
@@ -436,37 +437,25 @@ Z+yQ5jhu/fmSBNhqO/8Lp+Y=
         )
         .unwrap();
 
-        let (_, leaf) = x509_parser::parse_x509_certificate(certs[0].as_ref()).unwrap();
-        let aki = leaf
-            .extensions()
-            .iter()
-            .find_map(|ext| match ext.parsed_extension() {
-                x509_parser::extensions::ParsedExtension::AuthorityKeyIdentifier(aki) => Some(aki),
-                _ => None,
-            })
-            .expect("leaf certificate has no Authority Key Identifier");
-        let key_id = aki
-            .key_identifier
-            .as_ref()
-            .expect("AKI has no key identifier");
-
-        // The key identifier must match the CA certificate's Subject Key Identifier.
-        let ca_der = rustls_pemfile::certs(&mut io::BufReader::new(SERVER_CERT.as_bytes()))
-            .next()
-            .unwrap()
-            .unwrap();
-        let (_, ca) = x509_parser::parse_x509_certificate(ca_der.as_ref()).unwrap();
-        let ski = ca
-            .extensions()
-            .iter()
-            .find_map(|ext| match ext.parsed_extension() {
-                x509_parser::extensions::ParsedExtension::SubjectKeyIdentifier(ski) => {
-                    Some(ski.0.to_vec())
-                }
-                _ => None,
-            })
-            .expect("test CA certificate has no Subject Key Identifier");
-        assert_eq!(key_id.0.to_vec(), ski);
+        let ca_certs = load_certs_from_pem(SERVER_CERT).unwrap();
+        let (_, cert) = x509_parser::parse_x509_certificate(&certs[0]).unwrap();
+        let (_, ca) = x509_parser::parse_x509_certificate(&ca_certs[0]).unwrap();
+        assert!(matches!(
+            (
+                cert.get_extension_unique(&OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER)
+                    .unwrap()
+                    .unwrap()
+                    .parsed_extension(),
+                ca.get_extension_unique(&OID_X509_EXT_SUBJECT_KEY_IDENTIFIER)
+                    .unwrap()
+                    .unwrap()
+                    .parsed_extension(),
+            ),
+            (
+                ParsedExtension::AuthorityKeyIdentifier(authority_key_identifier),
+                ParsedExtension::SubjectKeyIdentifier(subject_key_identifier),
+            ) if authority_key_identifier.key_identifier.as_ref() == Some(subject_key_identifier)
+        ));
     }
 
     #[test]
