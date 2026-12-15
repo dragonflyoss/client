@@ -2036,28 +2036,240 @@ mod tests {
     }
 
     #[test]
-    fn register_custom_metrics_exposes_upload_and_stat_local_task_metrics() {
+    fn register_custom_metrics_exposes_all_custom_metrics() {
         register_custom_metrics();
 
-        let (tag, app) = ("register-test-tag", "register-test-app");
-        collect_upload_task_started_metrics(99, tag, app);
-        collect_upload_task_finished_metrics(99, tag, app, 1024, Duration::from_millis(10));
-        collect_upload_task_failure_metrics(99, tag, app);
-        collect_stat_local_task_started_metrics(99);
-        collect_stat_local_task_failure_metrics(99);
+        let counters: Vec<(&IntCounterVec, &[&str], &str)> = vec![
+            (
+                &UPLOAD_TASK_COUNT,
+                &["99", "register-tag", "register-app"],
+                "dragonfly_client_upload_task_total",
+            ),
+            (
+                &UPLOAD_TASK_FAILURE_COUNT,
+                &["99", "register-tag", "register-app"],
+                "dragonfly_client_upload_task_failure_total",
+            ),
+            (
+                &DOWNLOAD_TASK_COUNT,
+                &["99", "register-tag", "register-app", "0"],
+                "dragonfly_client_download_task_total",
+            ),
+            (
+                &DOWNLOAD_TASK_FAILURE_COUNT,
+                &["99", "register-tag", "register-app", "0"],
+                "dragonfly_client_download_task_failure_total",
+            ),
+            (
+                &PREFETCH_TASK_COUNT,
+                &["99", "register-tag", "register-app", "0"],
+                "dragonfly_client_prefetch_task_total",
+            ),
+            (
+                &PREFETCH_TASK_FAILURE_COUNT,
+                &["99", "register-tag", "register-app", "0"],
+                "dragonfly_client_prefetch_task_failure_total",
+            ),
+            (
+                &DOWNLOAD_TRAFFIC,
+                &["register-type"],
+                "dragonfly_client_download_traffic",
+            ),
+            (&UPLOAD_TRAFFIC, &[], "dragonfly_client_upload_traffic"),
+            (
+                &BACKEND_REQUEST_COUNT,
+                &["register-scheme", "register-method"],
+                "dragonfly_client_backend_request_total",
+            ),
+            (
+                &BACKEND_REQUEST_FAILURE_COUNT,
+                &["register-scheme", "register-method"],
+                "dragonfly_client_backend_request_failure_total",
+            ),
+            (
+                &PROXY_REQUEST_COUNT,
+                &["register-scheme", "register-method"],
+                "dragonfly_client_proxy_request_total",
+            ),
+            (
+                &PROXY_REQUEST_FAILURE_COUNT,
+                &[],
+                "dragonfly_client_proxy_request_failure_total",
+            ),
+            (
+                &PROXY_REQUEST_VIA_DFDAEMON_COUNT,
+                &[],
+                "dragonfly_client_proxy_request_via_dfdaemon_total",
+            ),
+            (
+                &PROXY_REQUEST_RATE_LIMITED_COUNT,
+                &[],
+                "dragonfly_client_proxy_request_rate_limited_total",
+            ),
+            (
+                &UPDATE_TASK_COUNT,
+                &["99"],
+                "dragonfly_client_update_task_total",
+            ),
+            (
+                &UPDATE_TASK_FAILURE_COUNT,
+                &["99"],
+                "dragonfly_client_update_task_failure_total",
+            ),
+            (
+                &STAT_TASK_COUNT,
+                &["99"],
+                "dragonfly_client_stat_task_total",
+            ),
+            (
+                &STAT_TASK_FAILURE_COUNT,
+                &["99"],
+                "dragonfly_client_stat_task_failure_total",
+            ),
+            (
+                &STAT_LOCAL_TASK_COUNT,
+                &["99"],
+                "dragonfly_client_stat_local_task_total",
+            ),
+            (
+                &STAT_LOCAL_TASK_FAILURE_COUNT,
+                &["99"],
+                "dragonfly_client_stat_local_task_failure_total",
+            ),
+            (
+                &LIST_LOCAL_TASKS_COUNT,
+                &["99"],
+                "dragonfly_client_list_local_tasks_total",
+            ),
+            (
+                &LIST_LOCAL_TASKS_FAILURE_COUNT,
+                &["99"],
+                "dragonfly_client_list_tasks_failure_total",
+            ),
+            (
+                &LIST_TASK_ENTRIES_COUNT,
+                &["99"],
+                "dragonfly_client_list_task_entries_total",
+            ),
+            (
+                &LIST_TASK_ENTRIES_FAILURE_COUNT,
+                &["99"],
+                "dragonfly_client_list_task_entries_failure_total",
+            ),
+            (
+                &DELETE_TASK_COUNT,
+                &["99"],
+                "dragonfly_client_delete_task_total",
+            ),
+            (
+                &DELETE_TASK_FAILURE_COUNT,
+                &["99"],
+                "dragonfly_client_delete_task_failure_total",
+            ),
+            (
+                &DELETE_LOCAL_TASK_COUNT,
+                &["99"],
+                "dragonfly_client_delete_local_task_total",
+            ),
+            (
+                &DELETE_LOCAL_TASK_FAILURE_COUNT,
+                &["99"],
+                "dragonfly_client_delete_local_task_failure_total",
+            ),
+            (
+                &DELETE_HOST_COUNT,
+                &[],
+                "dragonfly_client_delete_host_total",
+            ),
+            (
+                &DELETE_HOST_FAILURE_COUNT,
+                &[],
+                "dragonfly_client_delete_host_failure_total",
+            ),
+            (
+                &DOWNLOAD_TASK_BLOCKED_COUNT,
+                &["99"],
+                "dragonfly_client_download_task_blocked_total",
+            ),
+            (
+                &UPLOAD_TASK_BLOCKED_COUNT,
+                &["99"],
+                "dragonfly_client_upload_task_blocked_total",
+            ),
+        ];
+
+        let gauges: Vec<(&IntGaugeVec, &[&str], &str)> = vec![
+            (
+                &VERSION_GAUGE,
+                &["v0", "commit", "platform", "build-time"],
+                "dragonfly_client_version",
+            ),
+            (
+                &CONCURRENT_UPLOAD_TASK_GAUGE,
+                &["99", "register-tag", "register-app"],
+                "dragonfly_client_concurrent_upload_task_total",
+            ),
+            (
+                &CONCURRENT_DOWNLOAD_TASK_GAUGE,
+                &["99", "register-tag", "register-app", "0"],
+                "dragonfly_client_concurrent_download_task_total",
+            ),
+            (
+                &CONCURRENT_UPLOAD_PIECE_GAUGE,
+                &[],
+                "dragonfly_client_concurrent_upload_piece_total",
+            ),
+            (&DISK_SPACE, &[], "dragonfly_client_disk_space_total"),
+            (
+                &DISK_USAGE_SPACE,
+                &[],
+                "dragonfly_client_disk_usage_space_total",
+            ),
+        ];
+
+        let histograms: Vec<(&HistogramVec, &[&str], &str)> = vec![
+            (
+                &UPLOAD_TASK_DURATION,
+                &["99", "1"],
+                "dragonfly_client_upload_task_duration_milliseconds",
+            ),
+            (
+                &DOWNLOAD_PIECE_DURATION,
+                &["register-type"],
+                "dragonfly_client_download_piece_duration_milliseconds",
+            ),
+            (
+                &DOWNLOAD_TASK_DURATION,
+                &["99", "1"],
+                "dragonfly_client_download_task_duration_milliseconds",
+            ),
+            (
+                &BACKEND_REQUEST_DURATION,
+                &["register-scheme", "register-method"],
+                "dragonfly_client_backend_request_duration_milliseconds",
+            ),
+        ];
+
+        let mut expected_names =
+            Vec::with_capacity(counters.len() + gauges.len() + histograms.len());
+        for (metric, labels, name) in counters {
+            metric.with_label_values(labels);
+            expected_names.push(name);
+        }
+        for (metric, labels, name) in gauges {
+            metric.with_label_values(labels);
+            expected_names.push(name);
+        }
+        for (metric, labels, name) in histograms {
+            metric.with_label_values(labels);
+            expected_names.push(name);
+        }
 
         let families = REGISTRY.gather();
         let names: Vec<&str> = families.iter().map(|family| family.get_name()).collect();
-        let test_cases = vec![
-            "dragonfly_client_upload_task_total",
-            "dragonfly_client_upload_task_failure_total",
-            "dragonfly_client_concurrent_upload_task_total",
-            "dragonfly_client_upload_task_duration_milliseconds",
-            "dragonfly_client_stat_local_task_total",
-            "dragonfly_client_stat_local_task_failure_total",
-        ];
 
-        for expected in test_cases {
+        assert_eq!(names.len(), expected_names.len());
+        for expected in expected_names {
             assert!(names.contains(&expected), "missing {expected}");
         }
     }
