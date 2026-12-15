@@ -19,7 +19,6 @@ use dragonfly_client_core::{
     error::{ErrorType, OrErr},
     Error, Result,
 };
-use rocksdb::WriteOptions;
 use std::{
     ops::Deref,
     path::{Path, PathBuf},
@@ -123,6 +122,8 @@ impl RocksdbStorageEngine {
 
         // Initialize the column family options for the prefix-scanned column families.
         let mut prefix_cf_options = rocksdb::Options::default();
+        prefix_cf_options.set_compression_type(rocksdb::DBCompressionType::Lz4);
+        prefix_cf_options.set_bottommost_compression_type(rocksdb::DBCompressionType::Lz4);
         prefix_cf_options.set_prefix_extractor(rocksdb::SliceTransform::create_fixed_prefix(64));
         prefix_cf_options.set_memtable_prefix_bloom_ratio(0.25);
         prefix_cf_options
@@ -131,6 +132,8 @@ impl RocksdbStorageEngine {
 
         // Initialize the column family options for the point-lookup column families.
         let mut cf_options = rocksdb::Options::default();
+        cf_options.set_compression_type(rocksdb::DBCompressionType::Lz4);
+        cf_options.set_bottommost_compression_type(rocksdb::DBCompressionType::Lz4);
         cf_options.optimize_level_style_compaction(Self::DEFAULT_MEMTABLE_MEMORY_BUDGET);
         cf_options.set_block_based_table_factory(&block_options);
 
@@ -232,10 +235,7 @@ impl Operations for RocksdbStorageEngine {
     /// Puts the object by key.
     fn put<O: DatabaseObject>(&self, key: &[u8], value: &O) -> Result<()> {
         let cf = cf_handle::<O>(self)?;
-        let mut options = rocksdb::WriteOptions::default();
-        options.set_sync(false);
-
-        self.put_cf_opt(cf, key, value.serialized()?, &options)
+        self.put_cf(cf, key, value.serialized()?)
             .or_err(ErrorType::StorageError)?;
         Ok(())
     }
@@ -243,11 +243,7 @@ impl Operations for RocksdbStorageEngine {
     /// Deletes the object by key.
     fn delete<O: DatabaseObject>(&self, key: &[u8]) -> Result<()> {
         let cf = cf_handle::<O>(self)?;
-        let mut options = WriteOptions::default();
-        options.set_sync(false);
-
-        self.delete_cf_opt(cf, key, &options)
-            .or_err(ErrorType::StorageError)?;
+        self.delete_cf(cf, key).or_err(ErrorType::StorageError)?;
         Ok(())
     }
 
@@ -316,11 +312,7 @@ impl Operations for RocksdbStorageEngine {
             batch.delete_cf(cf, key);
         }
 
-        let mut options = WriteOptions::default();
-        options.set_sync(false);
-        Ok(self
-            .write_opt(batch, &options)
-            .or_err(ErrorType::StorageError)?)
+        Ok(self.write(batch).or_err(ErrorType::StorageError)?)
     }
 
     /// Writes the puts and deletes of the batch atomically.
@@ -343,11 +335,7 @@ impl Operations for RocksdbStorageEngine {
             }
         }
 
-        let mut options = WriteOptions::default();
-        options.set_sync(false);
-        Ok(self
-            .write_opt(rocksdb_batch, &options)
-            .or_err(ErrorType::StorageError)?)
+        Ok(self.write(rocksdb_batch).or_err(ErrorType::StorageError)?)
     }
 }
 
