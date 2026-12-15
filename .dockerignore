@@ -1,0 +1,11 @@
+.github
+target
+docs
+certs
+scripts
+ci
+*.md
+*.profraw
+lcov.info
+codecov.yml
+.DS_Store
