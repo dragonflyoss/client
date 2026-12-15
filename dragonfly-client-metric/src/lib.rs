@@ -981,7 +981,6 @@ pub fn collect_upload_task_started_metrics(typ: i32, tag: &str, app: &str) {
     let typ = typ.to_string();
 
     UPLOAD_TASK_COUNT.with_label_values(&[&typ, tag, app]).inc();
-
     CONCURRENT_UPLOAD_TASK_GAUGE
         .with_label_values(&[&typ, tag, app])
         .inc();
@@ -2047,21 +2046,19 @@ mod tests {
         collect_stat_local_task_started_metrics(99);
         collect_stat_local_task_failure_metrics(99);
 
-        let gathered = REGISTRY.gather();
-        let names: Vec<&str> = gathered.iter().map(|family| family.get_name()).collect();
-
-        for expected in [
+        let families = REGISTRY.gather();
+        let names: Vec<&str> = families.iter().map(|family| family.get_name()).collect();
+        let test_cases = vec![
             "dragonfly_client_upload_task_total",
             "dragonfly_client_upload_task_failure_total",
             "dragonfly_client_concurrent_upload_task_total",
             "dragonfly_client_upload_task_duration_milliseconds",
             "dragonfly_client_stat_local_task_total",
             "dragonfly_client_stat_local_task_failure_total",
-        ] {
-            assert!(
-                names.contains(&expected),
-                "expected metric {expected} to be registered"
-            );
+        ];
+
+        for expected in test_cases {
+            assert!(names.contains(&expected), "missing {expected}");
         }
     }
 }
