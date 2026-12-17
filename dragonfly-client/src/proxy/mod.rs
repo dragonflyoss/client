@@ -1295,11 +1295,16 @@ async fn proxy_head_via_dfdaemon(
     config: Arc<Config>,
     task_manager: Arc<Task>,
     rule: &Rule,
-    request: Request<hyper::body::Incoming>,
+    mut request: Request<hyper::body::Incoming>,
     remote_ip: std::net::IpAddr,
     http_client: Client<HttpConnector, hyper::body::Incoming>,
     https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
 ) -> ClientResult<Response> {
+    // A GET that matches the rule is sent with the backend request header, so is the HEAD
+    // for the same URL. It is added just before the request is proxied, so it isn't part
+    // of the download task request or the logs.
+    let backend_request_header = config.backend.request_header.clone();
+
     // If the request is for the blob or the manifest referenced by the digest, respond
     // with the task metadata if the remote server is unavailable.
     let url = request.uri().to_string();
@@ -1319,6 +1324,7 @@ async fn proxy_head_via_dfdaemon(
             };
 
         // Proxy the request directly to the remote server.
+        insert_backend_request_header(backend_request_header.as_ref(), request.headers_mut())?;
         let response = if request.uri().scheme().cloned() == Some(http::uri::Scheme::HTTPS) {
             proxy_via_https(request, https_client).await
         } else {
@@ -1404,11 +1410,31 @@ async fn proxy_head_via_dfdaemon(
     }
 
     // Proxy the request directly to the remote server.
+    insert_backend_request_header(backend_request_header.as_ref(), request.headers_mut())?;
     if request.uri().scheme().cloned() == Some(http::uri::Scheme::HTTPS) {
         return proxy_via_https(request, https_client).await;
     }
 
     proxy_via_http(request, http_client).await
+}
+
+/// Adds the backend request header to the request header, without replacing a header the
+/// request already has, like the http backend does for downloads.
+fn insert_backend_request_header(
+    backend_request_header: Option<&HashMap<String, String>>,
+    request_header: &mut http::HeaderMap,
+) -> ClientResult<()> {
+    let Some(backend_request_header) = backend_request_header else {
+        return Ok(());
+    };
+
+    for (key, value) in hashmap_to_headermap(backend_request_header)? {
+        if let Some(key) = key {
+            request_header.entry(key).or_insert(value);
+        }
+    }
+
+    Ok(())
 }
 
 /// Proxies the HEAD request for the manifest referenced by the tag via the scheduler. It
@@ -1850,6 +1876,43 @@ mod tests {
     use super::*;
     use dragonfly_api::common::v2::Range;
     use regex::Regex;
+
+    #[test]
+    fn insert_backend_request_header_adds_missing_headers_only() {
+        let backend: HashMap<String, String> = [
+            ("Authorization".to_string(), "Basic backend".to_string()),
+            ("X-Extra".to_string(), "extra".to_string()),
+        ]
+        .into_iter()
+        .collect();
+
+        // No backend header: the request header is unchanged.
+        let mut header = http::HeaderMap::new();
+        header.insert("accept", "*/*".parse().unwrap());
+        insert_backend_request_header(None, &mut header).unwrap();
+        assert_eq!(header.len(), 1);
+
+        // Missing headers are added.
+        insert_backend_request_header(Some(&backend), &mut header).unwrap();
+        assert_eq!(header.get("authorization").unwrap(), "Basic backend");
+        assert_eq!(header.get("x-extra").unwrap(), "extra");
+        assert_eq!(header.get("accept").unwrap(), "*/*");
+
+        // A header the request already has is kept, as the http backend does.
+        let mut header = http::HeaderMap::new();
+        header.insert("authorization", "Bearer client".parse().unwrap());
+        insert_backend_request_header(Some(&backend), &mut header).unwrap();
+        assert_eq!(header.get("authorization").unwrap(), "Bearer client");
+        assert_eq!(header.get("x-extra").unwrap(), "extra");
+
+        // An invalid backend header is an error, not a silently unauthenticated request.
+        let invalid: HashMap<String, String> = [("bad header".to_string(), "v".to_string())]
+            .into_iter()
+            .collect();
+        assert!(
+            insert_backend_request_header(Some(&invalid), &mut http::HeaderMap::new()).is_err()
+        );
+    }
 
     #[test]
     fn find_matching_rule_returns_the_first_match_ignoring_query_and_fragment() {
