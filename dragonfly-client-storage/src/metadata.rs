@@ -651,6 +651,12 @@ struct UploadStats {
 
     /// The count of the task has been uploaded by other peers.
     pub uploaded_count: u64,
+
+    /// The last time the task was served from local storage: reused for a
+    /// download, or uploaded to another peer. In memory like the counts, so a
+    /// hit doesn't write to the storage engine; lost on restart, when
+    /// `last_used_at` falls back to `updated_at`.
+    pub last_used_at: Option<NaiveDateTime>,
 }
 
 /// Metadata manages the metadata of Task, Piece, PersistentCacheTask, etc.
@@ -685,6 +691,7 @@ impl<E: StorageEngineOwned> Metadata<E> {
                     && task.piece_length().is_some()
                     && !task.is_failed()
                 {
+                    self.mark_task_used(id);
                     return Ok((task, true));
                 } else {
                     // If reuse conditions are not met, update metadata and retry with HEAD request.
@@ -823,10 +830,31 @@ impl<E: StorageEngineOwned> Metadata<E> {
     /// Updates the in-memory upload statistics of the task when task uploads started.
     #[instrument(level = "debug", skip_all)]
     pub fn upload_task_started(&self, id: &str) {
+        let mut stats = self.upload_stats.entry(id.to_string()).or_default();
+        stats.uploading_count += 1;
+        stats.last_used_at = Some(Utc::now().naive_utc());
+    }
+
+    /// Records that the task was served from local storage, for
+    /// [`Metadata::last_used_at`].
+    fn mark_task_used(&self, id: &str) {
         self.upload_stats
             .entry(id.to_string())
             .or_default()
-            .uploading_count += 1;
+            .last_used_at = Some(Utc::now().naive_utc());
+    }
+
+    /// The last time the task was used: the later of its `updated_at` (created,
+    /// downloaded from the source or a peer) and the last time it was served
+    /// from local storage since this process started. Eviction by disk usage
+    /// takes the least recently used task first by this time; `updated_at`
+    /// alone is the last download, so a task served constantly since its
+    /// download would be the first one evicted.
+    pub fn last_used_at(&self, task: &Task) -> NaiveDateTime {
+        self.upload_stats
+            .get(&task.id)
+            .and_then(|stats| stats.last_used_at)
+            .map_or(task.updated_at, |used| used.max(task.updated_at))
     }
 
     /// Updates the in-memory upload statistics of the task when task uploads finished.
@@ -2890,5 +2918,77 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn served_task_is_used_after_a_newer_download() {
+        let dir = tempdir().unwrap();
+        let metadata = metadata(dir.path());
+        for id in [TASK_ID, OTHER_TASK_ID] {
+            metadata
+                .download_task_started(id, 1024, 4096, None)
+                .unwrap();
+            metadata.download_task_finished(id).unwrap();
+        }
+        let task = metadata.get_task(TASK_ID).unwrap().unwrap();
+        let other = metadata.get_task(OTHER_TASK_ID).unwrap().unwrap();
+        // Downloaded first, so by updated_at alone it would be evicted first.
+        assert!(task.updated_at <= other.updated_at);
+        assert_eq!(metadata.last_used_at(&task), task.updated_at);
+
+        // Served from local storage: the reuse marks it used.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let (_, reused) = metadata.prepare_download_task(TASK_ID).unwrap();
+        assert!(reused);
+        let task = metadata.get_task(TASK_ID).unwrap().unwrap();
+        assert!(metadata.last_used_at(&task) > other.updated_at);
+        // The storage engine isn't written by a hit.
+        assert!(task.updated_at <= other.updated_at);
+
+        let mut tasks = metadata.get_tasks().unwrap();
+        tasks.sort_by_cached_key(|task| metadata.last_used_at(task));
+        let order: Vec<&str> = tasks.iter().map(|task| task.id.as_str()).collect();
+        assert_eq!(order, vec![OTHER_TASK_ID, TASK_ID]);
+    }
+
+    #[test]
+    fn upload_marks_task_used_and_delete_forgets_it() {
+        let dir = tempdir().unwrap();
+        let metadata = metadata(dir.path());
+        metadata
+            .download_task_started(TASK_ID, 1024, 4096, None)
+            .unwrap();
+        metadata.download_task_finished(TASK_ID).unwrap();
+        let before = metadata.get_task(TASK_ID).unwrap().unwrap().updated_at;
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        metadata.upload_task_started(TASK_ID);
+        let task = metadata.get_task(TASK_ID).unwrap().unwrap();
+        assert!(task.is_uploading());
+        assert!(metadata.last_used_at(&task) > before);
+        metadata.upload_task_finished(TASK_ID);
+
+        metadata.delete_task(TASK_ID).unwrap();
+        assert!(metadata.upload_stats.get(TASK_ID).is_none());
+    }
+
+    #[test]
+    fn unfinished_or_failed_task_is_not_marked_used() {
+        let dir = tempdir().unwrap();
+        let metadata = metadata(dir.path());
+
+        // New task: created, not reused.
+        let (task, reused) = metadata.prepare_download_task(TASK_ID).unwrap();
+        assert!(!reused);
+        assert_eq!(metadata.last_used_at(&task), task.updated_at);
+
+        // Failed task: retried, not reused.
+        metadata
+            .download_task_started(TASK_ID, 1024, 4096, None)
+            .unwrap();
+        metadata.download_task_failed(TASK_ID).unwrap();
+        let (task, reused) = metadata.prepare_download_task(TASK_ID).unwrap();
+        assert!(!reused);
+        assert_eq!(metadata.last_used_at(&task), task.updated_at);
     }
 }
