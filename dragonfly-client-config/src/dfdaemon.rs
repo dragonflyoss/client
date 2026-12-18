@@ -356,6 +356,13 @@ fn default_gc_policy_page_cache_idle_timeout() -> Duration {
     Duration::from_secs(2_400)
 }
 
+/// Returns the default minimum age since last activity for disk usage eviction,
+/// default is 5 minutes.
+#[inline]
+fn default_gc_policy_min_task_age() -> Duration {
+    Duration::from_secs(300)
+}
+
 /// Returns the default threshold of the disk usage to do gc.
 #[inline]
 fn default_gc_policy_disk_threshold() -> ByteSize {
@@ -1219,6 +1226,14 @@ pub struct Policy {
     )]
     pub disk_threshold: ByteSize,
 
+    /// The minimum age since the last download or upload activity for a task
+    /// to be evicted by disk usage. Tasks active within this window are skipped
+    /// so that just-finished or actively served tasks are not deleted while
+    /// still being read (for example when other consumers fill up a shared disk).
+    /// Set to 0 to disable the protection.
+    #[serde(default = "default_gc_policy_min_task_age", with = "humantime_serde")]
+    pub min_task_age: Duration,
+
     /// The high threshold percent of the disk usage.
     /// If the disk usage is greater than the threshold, dfdaemon will do gc.
     #[serde(
@@ -1247,6 +1262,7 @@ impl Default for Policy {
             persistent_task_ttl: default_gc_policy_persistent_task_ttl(),
             persistent_cache_task_ttl: default_gc_policy_persistent_cache_task_ttl(),
             page_cache_idle_timeout: default_gc_policy_page_cache_idle_timeout(),
+            min_task_age: default_gc_policy_min_task_age(),
             disk_high_threshold_percent: default_gc_policy_disk_high_threshold_percent(),
             disk_low_threshold_percent: default_gc_policy_disk_low_threshold_percent(),
         }

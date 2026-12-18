@@ -410,6 +410,10 @@ impl Piece {
             };
         });
 
+        // Mark the task as downloading until this piece download completes or is
+        // cancelled, so GC does not evict the task while pieces are in flight.
+        let _download_guard = self.storage.track_task_download(task_id);
+
         // Record the start time.
         let start_time = Instant::now();
         let (mut stream, offset, digest) = match (
@@ -557,6 +561,10 @@ impl Piece {
                 error!("set piece metadata failed: {}", err)
             };
         });
+
+        // Mark the task as downloading until this piece download completes or is
+        // cancelled, so GC does not evict the task while pieces are in flight.
+        let _download_guard = self.storage.track_task_download(task_id);
 
         // Download the piece from the source.
         let backend = self.backend_factory.build(url).inspect_err(|err| {
