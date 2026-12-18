@@ -32,6 +32,8 @@ use sysinfo::System;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, instrument};
 
+pub mod reannounce;
+
 /// Announcer for broadcasting dfdaemon information to the manager and scheduler.
 pub struct SchedulerAnnouncer {
     /// Configuration of the dfdaemon.
