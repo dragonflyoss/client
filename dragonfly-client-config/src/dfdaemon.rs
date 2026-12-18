@@ -1085,6 +1085,11 @@ pub struct Storage {
     #[serde(default = "default_storage_keep")]
     pub keep: bool,
 
+    /// The configuration for re-announcing persisted tasks to the scheduler on
+    /// startup when `keep` is enabled.
+    #[serde(default)]
+    pub reannounce: Reannounce,
+
     /// The timeout for writing a piece to storage(e.g., disk
     /// or cache).
     #[serde(
@@ -1151,12 +1156,110 @@ impl Default for Storage {
             writeback_mode: WritebackMode::default(),
             dir: crate::default_storage_dir(),
             keep: default_storage_keep(),
+            reannounce: Reannounce::default(),
             write_piece_timeout: default_storage_write_piece_timeout(),
             write_buffer_size: default_storage_write_buffer_size(),
             read_buffer_size: default_storage_read_buffer_size(),
             cache_capacity: default_storage_cache_capacity(),
         }
     }
+}
+
+/// Reannounce controls how dfdaemon re-announces finished tasks persisted in
+/// local storage (when `storage.keep` is true) to the scheduler after a restart,
+/// so the scheduler can schedule peers to download from this node again without
+/// waiting for new requests for those tasks.
+///
+/// The re-announcement is bounded to avoid overwhelming the scheduler during
+/// large rolling restarts: it starts after a random jitter, only reports the
+/// most recently active finished tasks up to `max_tasks`, and paces the
+/// `metadata_only` registrations by `interval` and `concurrency`.
+#[derive(Debug, Clone, Validate, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Reannounce {
+    /// Indicates whether to re-announce persisted finished tasks on startup,
+    /// default is false.
+    pub enable: bool,
+
+    /// The maximum number of most recently active tasks to re-announce per
+    /// startup, default is 500.
+    pub max_tasks: usize,
+
+    /// Only tasks whose last activity is within this duration are re-announced,
+    /// default is 24h.
+    #[serde(
+        default = "default_storage_reannounce_task_max_age",
+        with = "humantime_serde"
+    )]
+    pub task_max_age: Duration,
+
+    /// The upper bound of the random delay before re-announcement starts,
+    /// default is 30s.
+    #[serde(
+        default = "default_storage_reannounce_max_jitter",
+        with = "humantime_serde"
+    )]
+    pub max_jitter: Duration,
+
+    /// The minimum interval between starting two task re-announcements,
+    /// default is 50ms.
+    #[serde(
+        default = "default_storage_reannounce_interval",
+        with = "humantime_serde"
+    )]
+    pub interval: Duration,
+
+    /// The maximum number of concurrent task re-announcements, default is 4.
+    #[serde(default = "default_storage_reannounce_concurrency")]
+    #[validate(range(min = 1))]
+    pub concurrency: usize,
+
+    /// The timeout for re-announcing a single task, default is 10s.
+    #[serde(
+        default = "default_storage_reannounce_timeout",
+        with = "humantime_serde"
+    )]
+    pub timeout: Duration,
+}
+
+/// Implement Default for Reannounce.
+impl Default for Reannounce {
+    fn default() -> Self {
+        Reannounce {
+            enable: false,
+            max_tasks: 500,
+            task_max_age: default_storage_reannounce_task_max_age(),
+            max_jitter: default_storage_reannounce_max_jitter(),
+            interval: default_storage_reannounce_interval(),
+            concurrency: default_storage_reannounce_concurrency(),
+            timeout: default_storage_reannounce_timeout(),
+        }
+    }
+}
+
+#[inline]
+fn default_storage_reannounce_task_max_age() -> Duration {
+    Duration::from_secs(24 * 60 * 60)
+}
+
+#[inline]
+fn default_storage_reannounce_max_jitter() -> Duration {
+    Duration::from_secs(30)
+}
+
+#[inline]
+fn default_storage_reannounce_interval() -> Duration {
+    Duration::from_millis(50)
+}
+
+#[inline]
+fn default_storage_reannounce_concurrency() -> usize {
+    4
+}
+
+#[inline]
+fn default_storage_reannounce_timeout() -> Duration {
+    Duration::from_secs(10)
 }
 
 /// The policy configuration for gc.
