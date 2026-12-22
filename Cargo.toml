@@ -50,7 +50,7 @@ hex = "0.4"
 hostname = "^0.4"
 http = "1"
 http-body-util = "0.1.3"
-http-range-header = "0.4.2"
+http-range-header = "1.1.0"
 humantime = "2.3.0"
 humantime-serde = "1.1.1"
 hyper = { version = "1.9", features = ["full"] }
