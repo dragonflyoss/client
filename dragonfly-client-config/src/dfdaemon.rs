@@ -15,15 +15,13 @@
  */
 
 use bytesize::ByteSize;
-use dragonfly_client_core::{
-    error::{ErrorType, OrErr},
-    Result,
-};
-use dragonfly_client_util::{
-    http::basic_auth,
-    http::query_params::default_proxy_rule_filtered_query_params,
-    ratelimiter::bbr::BBRConfig,
-    tls::{generate_ca_cert_from_pem, generate_cert_from_pem},
+use dragonfly_client_core::error::{ErrorType, ExternalError, OrErr};
+use dragonfly_client_core::Result;
+use dragonfly_client_util::http::basic_auth;
+use dragonfly_client_util::http::query_params::default_proxy_rule_filtered_query_params;
+use dragonfly_client_util::ratelimiter::bbr::BBRConfig;
+use dragonfly_client_util::tls::{
+    generate_ca_cert_from_pem, generate_cert_from_pem, load_rustls_client_config,
 };
 use local_ip_address::{local_ip, local_ipv6};
 use rcgen::Certificate;
@@ -232,6 +230,12 @@ fn default_backend_put_timeout() -> Duration {
 /// Returns the default options for using hickory_dns in backend.
 fn default_backend_enable_hickory_dns() -> bool {
     true
+}
+
+/// Returns the default value for skipping backend TLS server certificate verification.
+#[inline]
+fn default_backend_insecure_skip_verify() -> bool {
+    false
 }
 
 /// Returns the default max count of schedule.
@@ -1775,6 +1779,18 @@ pub struct Backend {
         rename = "enableHickoryDNS"
     )]
     pub enable_hickory_dns: bool,
+
+    /// Indicates whether to skip verifying the server certificate of the backend.
+    ///
+    /// When set to `false` (default), the server certificate is verified against the
+    /// native root certificates and optional `ca_cert`.
+    #[serde(default = "default_backend_insecure_skip_verify")]
+    pub insecure_skip_verify: bool,
+
+    /// The root CA cert path with PEM format for the backend, trusted in addition
+    /// to the native root certificates. It is only used when `insecure_skip_verify`
+    /// is `false`.
+    pub ca_cert: Option<PathBuf>,
 }
 
 /// Implement Default for Backend.
@@ -1789,7 +1805,34 @@ impl Default for Backend {
             put_chunk_size: default_backend_put_chunk_size(),
             put_timeout: default_backend_put_timeout(),
             enable_hickory_dns: default_backend_enable_hickory_dns(),
+            insecure_skip_verify: default_backend_insecure_skip_verify(),
+            ca_cert: None,
         }
+    }
+}
+
+/// Implements Backend.
+impl Backend {
+    /// Loads the rustls client config when server certificate verification is enabled.
+    pub fn load_rustls_client_config(&self) -> Result<Option<rustls::ClientConfig>> {
+        if self.insecure_skip_verify {
+            return Ok(None);
+        }
+
+        let ca_certs = match &self.ca_cert {
+            Some(ca_cert_path) => {
+                let certs = generate_cert_from_pem(ca_cert_path)?;
+                if certs.is_empty() {
+                    return Err(ExternalError::new(ErrorType::CertificateError)
+                        .with_context("no certificates found in CA cert file")
+                        .into());
+                }
+                certs
+            }
+            None => Vec::new(),
+        };
+
+        Ok(Some(load_rustls_client_config(ca_certs)?))
     }
 }
 
@@ -1963,6 +2006,7 @@ mod tests {
     use super::*;
     use dragonfly_api::common::v2::SchedulingPolicy as ApiSchedulingPolicy;
     use dragonfly_client_core::Error;
+    use dragonfly_client_util::tls::install_crypto_provider;
     use tempfile::NamedTempFile;
     use validator::ValidationErrors;
 
@@ -2934,7 +2978,9 @@ mod tests {
                     "putConcurrentChunkCount": 2,
                     "putChunkSize": "2mib",
                     "putTimeout": "1m",
-                    "enableHickoryDNS": false
+                    "enableHickoryDNS": false,
+                    "insecureSkipVerify": true,
+                    "caCert": "/etc/ssl/certs/ca.crt"
                 }"#,
                 |backend| {
                     assert_eq!(
@@ -2955,6 +3001,11 @@ mod tests {
                     assert_eq!(backend.put_chunk_size, ByteSize::mib(2));
                     assert_eq!(backend.put_timeout, Duration::from_secs(60));
                     assert!(!backend.enable_hickory_dns);
+                    assert!(backend.insecure_skip_verify);
+                    assert_eq!(
+                        backend.ca_cert,
+                        Some(PathBuf::from("/etc/ssl/certs/ca.crt"))
+                    );
                 },
             ),
             ("{}", |backend| {
@@ -2969,12 +3020,62 @@ mod tests {
                 assert_eq!(backend.put_chunk_size, ByteSize::mib(8));
                 assert_eq!(backend.put_timeout, Duration::from_secs(900));
                 assert!(backend.enable_hickory_dns);
+                assert!(!backend.insecure_skip_verify);
+                assert!(backend.ca_cert.is_none());
             }),
         ];
 
         for (json, expect) in test_cases {
             let backend: Backend = serde_json::from_str(json).unwrap();
             expect(&backend);
+        }
+    }
+
+    #[test]
+    fn backend_load_rustls_client_config_verifies_when_enabled() {
+        install_crypto_provider().unwrap();
+
+        let valid_pem = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+            .unwrap()
+            .serialize_pem()
+            .unwrap();
+        let valid_file = NamedTempFile::new().unwrap();
+        std::fs::write(valid_file.path(), valid_pem).unwrap();
+
+        let empty_file = NamedTempFile::new().unwrap();
+        let missing_path = PathBuf::from("/nonexistent/dragonfly-backend-ca.pem");
+
+        let test_cases: Vec<(
+            bool,
+            Option<PathBuf>,
+            fn(Result<Option<rustls::ClientConfig>>),
+        )> = vec![
+            (true, None, |result| assert!(result.unwrap().is_none())),
+            (true, Some(missing_path.clone()), |result| {
+                assert!(result.unwrap().is_none());
+            }),
+            (false, None, |result| assert!(result.unwrap().is_some())),
+            (false, Some(valid_file.path().to_path_buf()), |result| {
+                assert!(result.unwrap().is_some());
+            }),
+            (false, Some(empty_file.path().to_path_buf()), |result| {
+                assert!(matches!(
+                    result,
+                    Err(Error::ExternalError(err)) if err.etype == ErrorType::CertificateError
+                ));
+            }),
+            (false, Some(missing_path), |result| {
+                assert!(matches!(result, Err(Error::IO(_))));
+            }),
+        ];
+
+        for (insecure_skip_verify, ca_cert, expect) in test_cases {
+            let backend = Backend {
+                insecure_skip_verify,
+                ca_cert,
+                ..Default::default()
+            };
+            expect(backend.load_rustls_client_config());
         }
     }
 

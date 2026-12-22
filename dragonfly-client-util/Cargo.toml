@@ -30,6 +30,7 @@ rcgen.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 rustls-pemfile.workspace = true
+rustls-platform-verifier.workspace = true
 fs2.workspace = true
 sha2.workspace = true
 uuid.workspace = true

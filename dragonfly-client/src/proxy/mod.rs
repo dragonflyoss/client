@@ -32,14 +32,14 @@ use dragonfly_client_metric::{
     collect_proxy_request_started_metrics, collect_proxy_request_via_dfdaemon_metrics,
 };
 use dragonfly_client_storage::metadata;
-use dragonfly_client_util::{
-    digest::{is_blob_digest_url, is_manifest_digest_url, is_manifest_url},
-    http::{hashmap_to_headermap, headermap_to_hashmap},
-    id_generator::{repository_revision, ImageIDParameter, TaskIDParameter},
-    shutdown,
-    tls::{generate_self_signed_certs_by_ca_cert, generate_simple_self_signed_certs, NoVerifier},
-    types::redacted::RedactedHTTPProxyRequest,
+use dragonfly_client_util::digest::{is_blob_digest_url, is_manifest_digest_url, is_manifest_url};
+use dragonfly_client_util::http::{hashmap_to_headermap, headermap_to_hashmap};
+use dragonfly_client_util::id_generator::{repository_revision, ImageIDParameter, TaskIDParameter};
+use dragonfly_client_util::shutdown;
+use dragonfly_client_util::tls::{
+    generate_self_signed_certs_by_ca_cert, generate_simple_self_signed_certs, NoVerifier,
 };
+use dragonfly_client_util::types::redacted::RedactedHTTPProxyRequest;
 use futures::TryStreamExt;
 use http_body_util::{combinators::BoxBody, BodyExt, Empty, StreamBody};
 use hyper::body::Frame;
@@ -120,11 +120,13 @@ impl Proxy {
         dynconfig: Arc<Dynconfig>,
         shutdown: shutdown::Shutdown,
         shutdown_complete_tx: mpsc::UnboundedSender<()>,
-    ) -> Self {
-        // Load and generate the registry certificates from the PEM format file.
+    ) -> ClientResult<Self> {
+        // Load the registry mirror certificate from the PEM file if configured.
         let registry_cert = match config.proxy.registry_mirror.load_cert_der() {
             Ok(registry_cert) => {
-                info!("load registry cert success");
+                if registry_cert.is_some() {
+                    info!("load registry cert success");
+                }
                 registry_cert
             }
             Err(err) => {
@@ -133,7 +135,7 @@ impl Proxy {
             }
         };
 
-        let client_config_builder = match registry_cert {
+        let tls_client_config = match registry_cert {
             Some(registry_cert) => {
                 let mut root_cert_store = RootCertStore::empty();
                 root_cert_store.add_parsable_certificates(registry_cert);
@@ -143,11 +145,16 @@ impl Proxy {
                     .with_root_certificates(root_cert_store)
                     .with_no_client_auth()
             }
-            // Default TLS client config with native roots.
-            None => rustls::ClientConfig::builder()
-                .dangerous()
-                .with_custom_certificate_verifier(NoVerifier::new())
-                .with_no_client_auth(),
+            None => config
+                .backend
+                .load_rustls_client_config()?
+                .unwrap_or_else(|| {
+                    // Default TLS client config with no validation.
+                    rustls::ClientConfig::builder()
+                        .dangerous()
+                        .with_custom_certificate_verifier(NoVerifier::new())
+                        .with_no_client_auth()
+                }),
         };
 
         // Initialize the connectors with the connect timeout.
@@ -169,7 +176,7 @@ impl Proxy {
                 .build(http_connector),
             https_client: Client::builder(TokioExecutor::new()).build(
                 hyper_rustls::HttpsConnectorBuilder::new()
-                    .with_tls_config(client_config_builder)
+                    .with_tls_config(tls_client_config)
                     .https_or_http()
                     .enable_http1()
                     .wrap_connector(https_connector),
@@ -201,7 +208,7 @@ impl Proxy {
             }
         };
 
-        proxy
+        Ok(proxy)
     }
 
     /// Starts the proxy server.

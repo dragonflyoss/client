@@ -262,6 +262,29 @@ pub fn load_key_from_pem(key_pem: &str) -> ClientResult<PrivateKeyDer<'static>> 
     Ok(key)
 }
 
+/// Loads a rustls client config using the platform verifier and additional CA certificates.
+#[instrument(skip_all)]
+pub fn load_rustls_client_config(
+    ca_certs: Vec<CertificateDer<'static>>,
+) -> ClientResult<rustls::ClientConfig> {
+    install_crypto_provider()?;
+
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+
+    let verifier =
+        rustls_platform_verifier::Verifier::new_with_extra_roots(ca_certs, provider.clone())
+            .or_err(ErrorType::CertificateError)?;
+
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .or_err(ErrorType::TLSConfigError)?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::type_complexity)]
@@ -545,6 +568,37 @@ Z+yQ5jhu/fmSBNhqO/8Lp+Y=
 
         for (pem, expect) in test_cases {
             expect(load_key_from_pem(pem));
+        }
+    }
+
+    #[test]
+    fn load_rustls_client_config_requires_valid_ca_certs() {
+        install_crypto_provider().unwrap();
+
+        let valid_certs = load_certs_from_pem(SERVER_CERT).unwrap();
+        let invalid_cert = CertificateDer::from(b"not a certificate".to_vec());
+        let test_cases: Vec<(
+            Vec<CertificateDer<'static>>,
+            fn(ClientResult<rustls::ClientConfig>),
+        )> = vec![
+            (vec![], |result| assert!(result.is_ok())),
+            (valid_certs.clone(), |result| assert!(result.is_ok())),
+            (vec![invalid_cert.clone()], |result| {
+                assert!(matches!(
+                    result,
+                    Err(ClientError::ExternalError(err)) if err.etype == ErrorType::CertificateError
+                ));
+            }),
+            (vec![valid_certs[0].clone(), invalid_cert], |result| {
+                assert!(matches!(
+                    result,
+                    Err(ClientError::ExternalError(err)) if err.etype == ErrorType::CertificateError
+                ));
+            }),
+        ];
+
+        for (ca_certs, expect) in test_cases {
+            expect(load_rustls_client_config(ca_certs));
         }
     }
 }
