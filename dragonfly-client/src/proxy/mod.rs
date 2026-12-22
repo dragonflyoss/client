@@ -90,10 +90,10 @@ pub struct Proxy {
     addr: SocketAddr,
 
     /// HTTP client for proxying requests directly to remote servers.
-    http_client: Client<HttpConnector, hyper::body::Incoming>,
+    http_client: DirectHttpClient,
 
     /// HTTPS client for proxying requests directly to remote servers.
-    https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
+    https_client: DirectHttpsClient,
 
     /// CA certificate of the proxy server to sign the self-signed certificate.
     server_ca_cert: Arc<Option<Certificate>>,
@@ -163,16 +163,22 @@ impl Proxy {
             config: config.clone(),
             task: task.clone(),
             addr: SocketAddr::new(config.proxy.server.ip.unwrap(), config.proxy.server.port),
-            http_client: Client::builder(TokioExecutor::new())
-                .http1_preserve_header_case(true)
-                .http1_title_case_headers(true)
-                .build(http_connector),
-            https_client: Client::builder(TokioExecutor::new()).build(
-                hyper_rustls::HttpsConnectorBuilder::new()
-                    .with_tls_config(client_config_builder)
-                    .https_or_http()
-                    .enable_http1()
-                    .wrap_connector(https_connector),
+            http_client: DirectHttpClient::new(
+                Client::builder(TokioExecutor::new())
+                    .http1_preserve_header_case(true)
+                    .http1_title_case_headers(true)
+                    .build(http_connector),
+                config.proxy.server.response_header_timeout,
+            ),
+            https_client: DirectHttpsClient::new(
+                Client::builder(TokioExecutor::new()).build(
+                    hyper_rustls::HttpsConnectorBuilder::new()
+                        .with_tls_config(client_config_builder)
+                        .https_or_http()
+                        .enable_http1()
+                        .wrap_connector(https_connector),
+                ),
+                config.proxy.server.response_header_timeout,
             ),
             server_ca_cert: Arc::new(None),
             request_rate_limiter: Arc::new(
@@ -227,9 +233,8 @@ impl Proxy {
         struct Context {
             config: Arc<Config>,
             task: Arc<Task>,
-            http_client: Client<HttpConnector, hyper::body::Incoming>,
-            https_client:
-                Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
+            http_client: DirectHttpClient,
+            https_client: DirectHttpsClient,
             server_ca_cert: Arc<Option<Certificate>>,
             request_rate_limiter: Arc<RateLimiter>,
             dynconfig: Arc<Dynconfig>,
@@ -306,8 +311,8 @@ pub async fn handler(
     config: Arc<Config>,
     task: Arc<Task>,
     request: Request<hyper::body::Incoming>,
-    http_client: Client<HttpConnector, hyper::body::Incoming>,
-    https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
+    http_client: DirectHttpClient,
+    https_client: DirectHttpsClient,
     server_ca_cert: Arc<Option<Certificate>>,
     request_rate_limiter: Arc<RateLimiter>,
     dynconfig: Arc<Dynconfig>,
@@ -405,8 +410,8 @@ pub async fn registry_mirror_http_handler(
     task: Arc<Task>,
     request: Request<hyper::body::Incoming>,
     remote_ip: std::net::IpAddr,
-    http_client: Client<HttpConnector, hyper::body::Incoming>,
-    https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
+    http_client: DirectHttpClient,
+    https_client: DirectHttpsClient,
     dynconfig: Arc<Dynconfig>,
 ) -> ClientResult<Response> {
     let request = make_registry_mirror_request(config.clone(), request)?;
@@ -430,8 +435,8 @@ pub async fn registry_mirror_https_handler(
     task: Arc<Task>,
     request: Request<hyper::body::Incoming>,
     remote_ip: std::net::IpAddr,
-    http_client: Client<HttpConnector, hyper::body::Incoming>,
-    https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
+    http_client: DirectHttpClient,
+    https_client: DirectHttpsClient,
     server_ca_cert: Arc<Option<Certificate>>,
     request_rate_limiter: Arc<RateLimiter>,
     dynconfig: Arc<Dynconfig>,
@@ -458,8 +463,8 @@ pub async fn http_handler(
     task: Arc<Task>,
     request: Request<hyper::body::Incoming>,
     remote_ip: std::net::IpAddr,
-    http_client: Client<HttpConnector, hyper::body::Incoming>,
-    https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
+    http_client: DirectHttpClient,
+    https_client: DirectHttpsClient,
     dynconfig: Arc<Dynconfig>,
 ) -> ClientResult<Response> {
     // Authenticate the request with the basic auth.
@@ -591,8 +596,8 @@ pub async fn https_handler(
     task: Arc<Task>,
     request: Request<hyper::body::Incoming>,
     remote_ip: std::net::IpAddr,
-    http_client: Client<HttpConnector, hyper::body::Incoming>,
-    https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
+    http_client: DirectHttpClient,
+    https_client: DirectHttpsClient,
     server_ca_cert: Arc<Option<Certificate>>,
     request_rate_limiter: Arc<RateLimiter>,
     dynconfig: Arc<Dynconfig>,
@@ -653,8 +658,8 @@ async fn upgraded_tunnel(
     host: String,
     port: u16,
     remote_ip: std::net::IpAddr,
-    http_client: Client<HttpConnector, hyper::body::Incoming>,
-    https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
+    http_client: DirectHttpClient,
+    https_client: DirectHttpsClient,
     server_ca_cert: Arc<Option<Certificate>>,
     request_rate_limiter: Arc<RateLimiter>,
     dynconfig: Arc<Dynconfig>,
@@ -730,8 +735,8 @@ pub async fn upgraded_handler(
     port: u16,
     mut request: Request<hyper::body::Incoming>,
     remote_ip: std::net::IpAddr,
-    http_client: Client<HttpConnector, hyper::body::Incoming>,
-    https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
+    http_client: DirectHttpClient,
+    https_client: DirectHttpsClient,
     request_rate_limiter: Arc<RateLimiter>,
     dynconfig: Arc<Dynconfig>,
 ) -> ClientResult<Response> {
@@ -1297,8 +1302,8 @@ async fn proxy_head_via_dfdaemon(
     rule: &Rule,
     request: Request<hyper::body::Incoming>,
     remote_ip: std::net::IpAddr,
-    http_client: Client<HttpConnector, hyper::body::Incoming>,
-    https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
+    http_client: DirectHttpClient,
+    https_client: DirectHttpsClient,
 ) -> ClientResult<Response> {
     // If the request is for the blob or the manifest referenced by the digest, respond
     // with the task metadata if the remote server is unavailable.
@@ -1420,8 +1425,8 @@ async fn proxy_head_manifest_tag_via_scheduler(
     task_manager: Arc<Task>,
     url: String,
     request: Request<hyper::body::Incoming>,
-    http_client: Client<HttpConnector, hyper::body::Incoming>,
-    https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
+    http_client: DirectHttpClient,
+    https_client: DirectHttpsClient,
 ) -> ClientResult<Response> {
     let reference = match task_manager
         .id_generator
@@ -1524,11 +1529,75 @@ async fn proxy_head_manifest_tag_via_scheduler(
     response
 }
 
+/// HTTP client for proxying requests directly to the remote server.
+pub type DirectHttpClient = DirectClient<HttpConnector>;
+
+/// HTTPS client for proxying requests directly to the remote server.
+pub type DirectHttpsClient = DirectClient<hyper_rustls::HttpsConnector<HttpConnector>>;
+
+/// Wraps a hyper client used for direct proxying and bounds the time spent
+/// waiting for the response headers. A TCP connection that is established but
+/// silently stalls (no response and no RST) would otherwise hang the caller
+/// indefinitely (e.g. a containerd manifest HEAD). Reading the response body
+/// is not bounded by this timeout.
+#[derive(Clone)]
+pub struct DirectClient<C> {
+    /// The underlying hyper client.
+    client: Client<C, hyper::body::Incoming>,
+
+    /// The maximum time to wait for the response headers, zero disables it.
+    response_header_timeout: Duration,
+}
+
+impl<C> DirectClient<C>
+where
+    C: hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static,
+{
+    /// Creates a new direct client with the response header timeout.
+    fn new(client: Client<C, hyper::body::Incoming>, response_header_timeout: Duration) -> Self {
+        Self {
+            client,
+            response_header_timeout,
+        }
+    }
+
+    /// Sends the request and returns 504 Gateway Timeout if the response
+    /// headers do not arrive within `response_header_timeout`.
+    async fn request(&self, request: Request<hyper::body::Incoming>) -> ClientResult<Response> {
+        let uri = request.uri().clone();
+        let response = if self.response_header_timeout.is_zero() {
+            self.client.request(request).await
+        } else {
+            match tokio::time::timeout(self.response_header_timeout, self.client.request(request))
+                .await
+            {
+                Ok(response) => response,
+                Err(_) => {
+                    error!(
+                        "direct proxy request {} timed out waiting for response headers after {:?}",
+                        uri, self.response_header_timeout
+                    );
+                    return Ok(make_error_response(
+                        header::ErrorType::Proxy,
+                        http::StatusCode::GATEWAY_TIMEOUT,
+                        None,
+                    ));
+                }
+            }
+        }
+        .inspect_err(|err| {
+            error!("request failed: {:?}", err);
+        })?;
+
+        Ok(response.map(|b| b.map_err(ClientError::from).boxed()))
+    }
+}
+
 /// Proxies the HTTP request directly to the remote server.
 #[instrument(level = "debug", skip_all)]
 async fn proxy_via_http(
     mut request: Request<hyper::body::Incoming>,
-    http_client: Client<HttpConnector, hyper::body::Incoming>,
+    http_client: DirectHttpClient,
 ) -> ClientResult<Response> {
     if request.uri().host().is_none() {
         error!("CONNECT host is not socket addr: {:?}", request.uri());
@@ -1555,18 +1624,14 @@ async fn proxy_via_http(
     .or_err(ErrorType::ParseError)?;
     request.headers_mut().insert(hyper::header::HOST, host);
 
-    let response = http_client.request(request).await.inspect_err(|err| {
-        error!("request failed: {:?}", err);
-    })?;
-
-    Ok(response.map(|b| b.map_err(ClientError::from).boxed()))
+    http_client.request(request).await
 }
 
 /// Proxies the HTTPS request directly to the remote server.
 #[instrument(level = "debug", skip_all)]
 async fn proxy_via_https(
     mut request: Request<hyper::body::Incoming>,
-    https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, hyper::body::Incoming>,
+    https_client: DirectHttpsClient,
 ) -> ClientResult<Response> {
     // Override Host header with the URI authority to handle containerd's
     // behavior with non-443 HTTPS ports, which otherwise causes request
@@ -1584,11 +1649,7 @@ async fn proxy_via_https(
     .or_err(ErrorType::ParseError)?;
     request.headers_mut().insert(hyper::header::HOST, host);
 
-    let response = https_client.request(request).await.inspect_err(|err| {
-        error!("request failed: {:?}", err);
-    })?;
-
-    Ok(response.map(|b| b.map_err(ClientError::from).boxed()))
+    https_client.request(request).await
 }
 
 /// Get a registry mirror request by the request.
@@ -2118,5 +2179,94 @@ mod tests {
 
             expect(response.headers());
         }
+    }
+    async fn spawn_direct_proxy(
+        upstream: std::net::SocketAddr,
+        response_header_timeout: Duration,
+    ) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut connector = HttpConnector::new();
+        connector.set_connect_timeout(Some(Duration::from_secs(1)));
+        let client = DirectHttpClient::new(
+            Client::builder(TokioExecutor::new()).build(connector),
+            response_header_timeout,
+        );
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let client = client.clone();
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(
+                        move |mut request: Request<hyper::body::Incoming>| {
+                            let client = client.clone();
+                            async move {
+                                *request.uri_mut() =
+                                    format!("http://{upstream}/v2/").parse().unwrap();
+                                proxy_via_http(request, client).await
+                            }
+                        },
+                    );
+                    let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+
+        addr
+    }
+
+    #[tokio::test]
+    async fn direct_client_returns_gateway_timeout_when_upstream_stalls_before_headers() {
+        dragonfly_client_util::tls::install_crypto_provider().unwrap();
+        // Upstream accepts the TCP connection and never sends any bytes.
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_addr = stalled.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut streams = Vec::new();
+            while let Ok((stream, _)) = stalled.accept().await {
+                streams.push(stream);
+            }
+        });
+
+        let proxy_addr = spawn_direct_proxy(stalled_addr, Duration::from_millis(200)).await;
+        let started_at = std::time::Instant::now();
+        let response = reqwest::Client::new()
+            .head(format!("http://{proxy_addr}/v2/"))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), reqwest::StatusCode::GATEWAY_TIMEOUT);
+        assert!(started_at.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn direct_client_forwards_responses_within_timeout() {
+        dragonfly_client_util::tls::install_crypto_provider().unwrap();
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = upstream.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+
+        let proxy_addr = spawn_direct_proxy(upstream_addr, Duration::from_secs(5)).await;
+        let response = reqwest::Client::new()
+            .head(format!("http://{proxy_addr}/v2/"))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
     }
 }

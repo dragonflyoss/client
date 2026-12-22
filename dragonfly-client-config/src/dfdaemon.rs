@@ -402,6 +402,13 @@ pub fn default_proxy_request_rate_limit() -> u64 {
     4000
 }
 
+/// Returns the default timeout for waiting for the response headers when the
+/// proxy forwards a request directly to the remote server, default is 60s.
+#[inline]
+pub fn default_proxy_server_response_header_timeout() -> Duration {
+    Duration::from_secs(60)
+}
+
 /// Returns the default buffer size for reading piece, default is 2MiB.
 #[inline]
 pub fn default_proxy_read_buffer_size() -> usize {
@@ -1311,6 +1318,15 @@ pub struct ProxyServer {
     #[serde(default = "default_proxy_request_rate_limit")]
     pub request_rate_limit: u64,
 
+    /// The maximum time to wait for the response headers when the proxy
+    /// forwards a request directly to the remote server (e.g. manifest HEAD).
+    /// It does not limit reading the response body. Set to 0 to disable.
+    #[serde(
+        default = "default_proxy_server_response_header_timeout",
+        with = "humantime_serde"
+    )]
+    pub response_header_timeout: Duration,
+
     /// The root CA cert path with PEM format for the proxy server to generate the server cert.
     ///
     /// If CA cert is empty, proxy will generate a smaple CA cert by rcgen::generate_simple_self_signed.
@@ -1351,6 +1367,7 @@ impl Default for ProxyServer {
             ip: None,
             port: default_proxy_server_port(),
             request_rate_limit: default_proxy_request_rate_limit(),
+            response_header_timeout: default_proxy_server_response_header_timeout(),
             ca_cert: None,
             ca_key: None,
             basic_auth: None,
