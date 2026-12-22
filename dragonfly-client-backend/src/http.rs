@@ -56,7 +56,8 @@ use dragonfly_client_core::{
     error::{ErrorType, OrErr},
     Error, Result,
 };
-use dragonfly_client_util::{http::validate_ranged_response, tls::NoVerifier};
+use dragonfly_client_util::http::validate_ranged_response;
+use dragonfly_client_util::tls::NoVerifier;
 use futures::{StreamExt, TryStreamExt};
 use http::header::{
     HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_RANGE, LOCATION, RANGE, TRANSFER_ENCODING,
@@ -136,8 +137,9 @@ impl HTTP {
     /// The default capacity for temporary redirect cache.
     const DEFAULT_CACHE_TEMPORARY_REDIRECT_CAPACITY: usize = 1000;
 
-    /// Create a new HTTP backend. If `tls_client_config` is None, the server
-    /// certificate is not verified.
+    /// Creates a new HTTP backend.
+    ///
+    /// If `tls_client_config` is `None`, server certificate verification is skipped.
     pub fn new(
         scheme: &str,
         request_header: Option<HashMap<String, String>>,
@@ -147,6 +149,14 @@ impl HTTP {
         enable_hickory_dns: bool,
         tls_client_config: Option<rustls::ClientConfig>,
     ) -> Result<HTTP> {
+        // Use the given TLS client config, or skip server certificate verification by default.
+        let tls_client_config = tls_client_config.unwrap_or_else(|| {
+            rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(NoVerifier::new())
+                .with_no_client_auth()
+        });
+
         // Disable automatic compression to prevent double-decompression issues.
         //
         // Problem scenario:
@@ -158,14 +168,6 @@ impl HTTP {
         //
         // Solution: Disable all compression formats (gzip, brotli, zstd, deflate) to ensure
         // we receive and store uncompressed content, eliminating the double-decompression issue.
-        // Use the given TLS client config, otherwise skip validation.
-        let client_config_builder = tls_client_config.unwrap_or_else(|| {
-            rustls::ClientConfig::builder()
-                .dangerous()
-                .with_custom_certificate_verifier(NoVerifier::new())
-                .with_no_client_auth()
-        });
-
         let client = reqwest::Client::builder()
             // Disable automatic compression to prevent double-decompression issues.
             .no_gzip()
@@ -174,7 +176,7 @@ impl HTTP {
             .no_deflate()
             .http1_only()
             .hickory_dns(enable_hickory_dns)
-            .use_preconfigured_tls(client_config_builder)
+            .use_preconfigured_tls(tls_client_config)
             .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
             .tcp_keepalive(KEEP_ALIVE_INTERVAL)
@@ -270,7 +272,7 @@ impl HTTP {
 
                 Ok(client)
             }
-            // Default TLS client config with no validation.
+            // Use the HTTP client with the configured backend TLS settings.
             None => Ok(self.client.clone()),
         }
     }
@@ -972,7 +974,7 @@ mod tests {
 
     use super::*;
     use dragonfly_client_util::tls::{
-        install_crypto_provider, load_certs_from_pem, load_key_from_pem, verified_client_config,
+        install_crypto_provider, load_certs_from_pem, load_key_from_pem, load_rustls_client_config,
     };
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use reqwest::StatusCode;
@@ -1528,8 +1530,16 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
         for (concurrent, expected_connections) in test_cases {
             let barrier = concurrent.then(|| Arc::new(Barrier::new(REQUESTS)));
             let (url, connections) = start_counting_server(barrier).await;
-            let http =
-                HTTP::new(HTTP_SCHEME, None, 0, true, Duration::from_secs(600), true).unwrap();
+            let http = HTTP::new(
+                HTTP_SCHEME,
+                None,
+                0,
+                true,
+                Duration::from_secs(600),
+                true,
+                None,
+            )
+            .unwrap();
             let request = || {
                 http.get(GetRequest {
                     task_id: "test".to_string(),
@@ -1754,7 +1764,16 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
     async fn stat_fails_within_the_connect_timeout_when_the_server_does_not_accept() {
         install_crypto_provider().unwrap();
         let (url, _listener, _streams) = start_full_backlog_server().await;
-        let http = HTTP::new(HTTP_SCHEME, None, 0, true, Duration::from_secs(600), true).unwrap();
+        let http = HTTP::new(
+            HTTP_SCHEME,
+            None,
+            0,
+            true,
+            Duration::from_secs(600),
+            true,
+            None,
+        )
+        .unwrap();
 
         let started_at = Instant::now();
         let stat = http
@@ -1862,14 +1881,52 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
 
     #[tokio::test]
     async fn https_requests_verify_the_server_cert_with_tls_client_config() {
-        install_crypto_provider();
+        install_crypto_provider().unwrap();
 
-        let test_cases: Vec<(&str, bool)> = vec![(CA_CERT, true), (WRONG_CA_CERT, false)];
+        let now = std::time::SystemTime::now();
+        let not_before = (now - Duration::from_secs(86400)).into();
+        let not_after = (now + Duration::from_secs(86400 * 30)).into();
 
-        let server_url = start_https_server(SERVER_CERT, SERVER_KEY).await;
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        ca_params.not_before = not_before;
+        ca_params.not_after = not_after;
+        let ca = rcgen::Certificate::from_params(ca_params).unwrap();
+        let ca_pem = ca.serialize_pem().unwrap();
+
+        let mut wrong_ca_params = rcgen::CertificateParams::default();
+        wrong_ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        wrong_ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        wrong_ca_params.not_before = not_before;
+        wrong_ca_params.not_after = not_after;
+        let wrong_ca = rcgen::Certificate::from_params(wrong_ca_params).unwrap();
+        let wrong_ca_pem = wrong_ca.serialize_pem().unwrap();
+
+        let mut server_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]);
+        server_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        server_params.not_before = not_before;
+        server_params.not_after = not_after;
+        let server_cert = rcgen::Certificate::from_params(server_params).unwrap();
+        let server_cert_pem = server_cert.serialize_pem_with_signer(&ca).unwrap();
+        let server_key_pem = server_cert.serialize_private_key_pem();
+
+        let test_cases: Vec<(Option<&str>, bool)> = vec![
+            (None, true),
+            (Some(ca_pem.as_str()), true),
+            (Some(wrong_ca_pem.as_str()), false),
+        ];
+
+        let server_url = start_https_server(&server_cert_pem, &server_key_pem).await;
         for (ca_pem, success) in test_cases {
-            let tls_client_config =
-                verified_client_config(Some(load_certs_from_pem(ca_pem).unwrap())).unwrap();
+            let tls_client_config = ca_pem
+                .map(|pem| load_rustls_client_config(load_certs_from_pem(pem).unwrap()).unwrap());
             let http = HTTP::new(
                 HTTPS_SCHEME,
                 None,
@@ -1877,7 +1934,7 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
                 true,
                 Duration::from_secs(600),
                 true,
-                Some(tls_client_config),
+                tls_client_config,
             )
             .unwrap();
 
@@ -2190,8 +2247,16 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
                 .mount(&server)
                 .await;
 
-            let http =
-                HTTP::new(HTTP_SCHEME, None, 1, true, Duration::from_secs(600), true).unwrap();
+            let http = HTTP::new(
+                HTTP_SCHEME,
+                None,
+                1,
+                true,
+                Duration::from_secs(600),
+                true,
+                None,
+            )
+            .unwrap();
             let url = format!("{}/redirect", server.uri());
             for expected_status in [StatusCode::OK, expected_status] {
                 let response = http
@@ -2272,8 +2337,16 @@ LJ8gCHKBOJy9dW62DcRWw6zzlTtt9y18/Btx0Hpawg==
                 .mount(&server)
                 .await;
 
-            let http =
-                HTTP::new(HTTP_SCHEME, None, 1, true, Duration::from_secs(600), true).unwrap();
+            let http = HTTP::new(
+                HTTP_SCHEME,
+                None,
+                1,
+                true,
+                Duration::from_secs(600),
+                true,
+                None,
+            )
+            .unwrap();
             let url = format!("{}/redirect", server.uri());
             for expected_status in [StatusCode::OK, expected_status] {
                 let response = http

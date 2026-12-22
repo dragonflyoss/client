@@ -352,7 +352,10 @@ async fn main() -> Result<(), anyhow::Error> {
         dynconfig.clone(),
         shutdown.clone(),
         shutdown_complete_tx.clone(),
-    );
+    )
+    .inspect_err(|err| {
+        error!("initialize proxy server failed: {}", err);
+    })?;
 
     // Initialize system monitor.
     let system_monitor = SystemMonitor::new(config.host.ip.unwrap(), config.upload.bandwidth_limit);

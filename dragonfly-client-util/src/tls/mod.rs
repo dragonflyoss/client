@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::vec::Vec;
 use std::{fs, io};
-use tracing::{instrument, warn};
+use tracing::instrument;
 
 /// The default capacity of the certificates cache.
 const DEFAULT_CERTS_CACHE_CAPACITY: usize = 1000;
@@ -134,40 +134,6 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         self.0.signature_verification_algorithms.supported_schemes()
     }
-}
-
-/// Builds a TLS client config that verifies the server certificate against the
-/// native root certificates and the given CA certificates.
-#[instrument(skip_all)]
-pub fn verified_client_config(
-    ca_certs: Option<Vec<CertificateDer<'static>>>,
-) -> ClientResult<rustls::ClientConfig> {
-    let mut root_cert_store = rustls::RootCertStore::empty();
-
-    let native_certs = rustls_native_certs::load_native_certs();
-    for err in native_certs.errors {
-        warn!("load native root certificates failed: {}", err);
-    }
-    root_cert_store.add_parsable_certificates(native_certs.certs);
-
-    if let Some(ca_certs) = ca_certs {
-        let (added, _) = root_cert_store.add_parsable_certificates(ca_certs);
-        if added == 0 {
-            return Err(ClientError::Unknown(
-                "no valid certificates found in the CA certificates".to_string(),
-            ));
-        }
-    }
-
-    if root_cert_store.is_empty() {
-        return Err(ClientError::Unknown(
-            "no root certificates found to verify the server certificate".to_string(),
-        ));
-    }
-
-    Ok(rustls::ClientConfig::builder()
-        .with_root_certificates(root_cert_store)
-        .with_no_client_auth())
 }
 
 /// Generate a CA certificate from PEM format files.
@@ -296,6 +262,29 @@ pub fn load_key_from_pem(key_pem: &str) -> ClientResult<PrivateKeyDer<'static>> 
     Ok(key)
 }
 
+/// Loads a rustls client config using the platform verifier and additional CA certificates.
+#[instrument(skip_all)]
+pub fn load_rustls_client_config(
+    ca_certs: Vec<CertificateDer<'static>>,
+) -> ClientResult<rustls::ClientConfig> {
+    install_crypto_provider()?;
+
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+
+    let verifier =
+        rustls_platform_verifier::Verifier::new_with_extra_roots(ca_certs, provider.clone())
+            .or_err(ErrorType::CertificateError)?;
+
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .or_err(ErrorType::TLSConfigError)?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::type_complexity)]
@@ -385,24 +374,6 @@ Z+yQ5jhu/fmSBNhqO/8Lp+Y=
         );
         assert!(result.is_ok());
         assert!(!verifier.supported_verify_schemes().is_empty());
-    }
-
-    #[test]
-    fn verified_client_config_requires_valid_ca_certs() {
-        install_crypto_provider();
-
-        let test_cases: Vec<(Vec<CertificateDer<'static>>, bool)> = vec![
-            (load_certs_from_pem(SERVER_CERT).unwrap(), true),
-            (vec![], false),
-            (
-                vec![CertificateDer::from(b"not a certificate".to_vec())],
-                false,
-            ),
-        ];
-
-        for (ca_certs, ok) in test_cases {
-            assert_eq!(verified_client_config(Some(ca_certs)).is_ok(), ok);
-        }
     }
 
     #[test]
@@ -597,6 +568,37 @@ Z+yQ5jhu/fmSBNhqO/8Lp+Y=
 
         for (pem, expect) in test_cases {
             expect(load_key_from_pem(pem));
+        }
+    }
+
+    #[test]
+    fn load_rustls_client_config_requires_valid_ca_certs() {
+        install_crypto_provider().unwrap();
+
+        let valid_certs = load_certs_from_pem(SERVER_CERT).unwrap();
+        let invalid_cert = CertificateDer::from(b"not a certificate".to_vec());
+        let test_cases: Vec<(
+            Vec<CertificateDer<'static>>,
+            fn(ClientResult<rustls::ClientConfig>),
+        )> = vec![
+            (vec![], |result| assert!(result.is_ok())),
+            (valid_certs.clone(), |result| assert!(result.is_ok())),
+            (vec![invalid_cert.clone()], |result| {
+                assert!(matches!(
+                    result,
+                    Err(ClientError::ExternalError(err)) if err.etype == ErrorType::CertificateError
+                ));
+            }),
+            (vec![valid_certs[0].clone(), invalid_cert], |result| {
+                assert!(matches!(
+                    result,
+                    Err(ClientError::ExternalError(err)) if err.etype == ErrorType::CertificateError
+                ));
+            }),
+        ];
+
+        for (ca_certs, expect) in test_cases {
+            expect(load_rustls_client_config(ca_certs));
         }
     }
 }
