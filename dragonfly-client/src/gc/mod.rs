@@ -224,7 +224,9 @@ impl GC {
     #[instrument(skip_all)]
     async fn evict_task_space(&self, need_evict_space: u64) -> Result<()> {
         let mut tasks = self.storage.get_tasks()?;
-        tasks.sort_by(|a, b| a.updated_at.cmp(&b.updated_at));
+        // Least recently used first. Sorting by updated_at alone evicts by last
+        // download: a task served from local storage ever since would go first.
+        tasks.sort_by_cached_key(|task| self.storage.task_last_used_at(task));
 
         let mut evicted_space = 0;
         for task in tasks {
@@ -254,6 +256,13 @@ impl GC {
             // If the task does not need to be evicted, skip it.
             if !task.need_evict() {
                 info!("task {} does not need to be evicted, skip it", task.id);
+                continue;
+            }
+
+            // A task being uploaded to another peer would be deleted under the
+            // upload; skip it this round.
+            if task.is_uploading() {
+                info!("task {} is being uploaded, skip it", task.id);
                 continue;
             }
 
