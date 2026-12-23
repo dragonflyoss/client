@@ -200,6 +200,12 @@ impl Storage {
         self.metadata.prefetch_task_failed(id)
     }
 
+    /// Marks the task as having an in-flight piece download until the returned
+    /// guard is dropped.
+    pub fn track_task_download(&self, task_id: &str) -> metadata::TaskDownloadGuard {
+        self.metadata.track_task_download(task_id)
+    }
+
     /// Returns the task metadata.
     #[instrument(level = "debug", skip_all)]
     pub fn get_task(&self, id: &str) -> Result<Option<metadata::Task>> {

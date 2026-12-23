@@ -154,7 +154,12 @@ impl GC {
     async fn evict_task_by_ttl(&self, tasks: &[metadata::Task]) -> Result<()> {
         info!("start to evict by task ttl");
         for task in tasks {
-            // If the task is expired and not uploading, evict the task.
+            // If the task is expired and not being downloaded or uploaded, evict the task.
+            if task.is_active() {
+                info!("task {} is active, skip evicting by ttl", task.id);
+                continue;
+            }
+
             if task.is_expired(self.config.gc.policy.task_ttl) {
                 self.storage.delete_task(&task.id).await;
                 info!("evict task {}", task.id);
@@ -224,8 +229,10 @@ impl GC {
     #[instrument(skip_all)]
     async fn evict_task_space(&self, need_evict_space: u64) -> Result<()> {
         let mut tasks = self.storage.get_tasks()?;
-        tasks.sort_by(|a, b| a.updated_at.cmp(&b.updated_at));
+        tasks.sort_by_key(|task| task.last_active_at());
 
+        let min_task_age = self.config.gc.policy.min_task_age;
+        let now = chrono::Utc::now().naive_utc();
         let mut evicted_space = 0;
         for task in tasks {
             // Evict enough space.
@@ -251,9 +258,20 @@ impl GC {
                 }
             };
 
-            // If the task does not need to be evicted, skip it.
+            // If the task does not need to be evicted (e.g. it is being downloaded
+            // or uploaded), skip it.
             if !task.need_evict() {
                 info!("task {} does not need to be evicted, skip it", task.id);
+                continue;
+            }
+
+            // Skip tasks with recent download or upload activity, so just-finished
+            // or actively served tasks are not deleted while still in use.
+            if !min_task_age.is_zero() && task.last_active_at() + min_task_age > now {
+                info!(
+                    "task {} was active within min task age {:?}, skip it",
+                    task.id, min_task_age
+                );
                 continue;
             }
 
@@ -538,5 +556,173 @@ impl GC {
 
         info!("evict total size {}", evicted_space);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dynconfig::Dynconfig;
+    use std::time::Duration;
+    use tempfile::tempdir;
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+
+    async fn start_health_only_scheduler() -> String {
+        let (health_reporter, health_service) = tonic_health::server::health_reporter();
+        health_reporter
+            .set_service_status("", tonic_health::ServingStatus::Serving)
+            .await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(health_service)
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+
+        format!("127.0.0.1:{}", addr.port())
+    }
+
+    async fn setup_gc(
+        min_task_age: Duration,
+        task_ttl: Duration,
+    ) -> (GC, Arc<Storage>, tempfile::TempDir) {
+        let temp_dir = tempdir().unwrap();
+        let log_dir = temp_dir.path().join("log");
+        std::fs::create_dir_all(&log_dir).unwrap();
+
+        let scheduler_addr = start_health_only_scheduler().await;
+        let dynconfig_path = temp_dir.path().join("dynconfig.yaml");
+        std::fs::write(
+            &dynconfig_path,
+            format!("scheduler:\n  addrs:\n    - \"{scheduler_addr}\"\n"),
+        )
+        .unwrap();
+
+        let mut config = Config::default();
+        config.manager.addr = None;
+        config.gc.policy.min_task_age = min_task_age;
+        config.gc.policy.task_ttl = task_ttl;
+        let config = Arc::new(config);
+
+        let shutdown = shutdown::Shutdown::new();
+        let (shutdown_complete_tx, _shutdown_complete_rx) = mpsc::unbounded_channel();
+        let dynconfig = Arc::new(
+            Dynconfig::new(
+                config.clone(),
+                dynconfig_path,
+                shutdown.clone(),
+                shutdown_complete_tx.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        let scheduler_client = Arc::new(
+            SchedulerClient::new(config.clone(), dynconfig)
+                .await
+                .unwrap(),
+        );
+        let storage = Arc::new(
+            Storage::new(config.clone(), temp_dir.path(), log_dir)
+                .await
+                .unwrap(),
+        );
+
+        let gc = GC::new(
+            config,
+            "host-0".to_string(),
+            storage.clone(),
+            scheduler_client,
+            shutdown,
+            shutdown_complete_tx,
+        );
+        (gc, storage, temp_dir)
+    }
+
+    async fn create_finished_task(storage: &Storage, task_id: &str, size: u64) {
+        storage
+            .download_task_started(task_id, size, size, None)
+            .await
+            .unwrap();
+        let piece_id = format!("{task_id}-0");
+        storage
+            .download_piece_started(&piece_id, 0, 0, size)
+            .await
+            .unwrap();
+        let mut stream = tokio_stream::iter(vec![Ok::<_, std::io::Error>(bytes::Bytes::from(
+            vec![7u8; size as usize],
+        ))]);
+        storage
+            .download_piece_from_source_finished(
+                &piece_id,
+                task_id,
+                0,
+                size,
+                false,
+                &mut stream,
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        storage.download_task_finished(task_id).unwrap();
+    }
+
+    #[tokio::test]
+    async fn evict_task_space_evicts_least_recently_active_first() {
+        let (gc, storage, _temp_dir) = setup_gc(Duration::ZERO, Duration::from_secs(3600)).await;
+        create_finished_task(&storage, "cold", 1024).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        create_finished_task(&storage, "hot", 1024).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        create_finished_task(&storage, "served", 1024).await;
+
+        // "cold" was downloaded first, but is about to serve a peer, so "hot"
+        // becomes the least recently active task and is evicted first.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Serving a piece to a peer refreshes the task's upload activity.
+        let (_piece, _reader) = storage.upload_piece("cold-0", "cold", None).await.unwrap();
+
+        gc.evict_task_space(1024).await.unwrap();
+        assert!(storage.is_task_exists("cold").unwrap());
+        assert!(!storage.is_task_exists("hot").unwrap());
+        assert!(storage.is_task_exists("served").unwrap());
+    }
+
+    #[tokio::test]
+    async fn evict_task_space_skips_tasks_within_min_task_age() {
+        let (gc, storage, _temp_dir) =
+            setup_gc(Duration::from_secs(3600), Duration::from_secs(3600)).await;
+        create_finished_task(&storage, "just-finished", 1024).await;
+
+        gc.evict_task_space(1024).await.unwrap();
+        assert!(storage.is_task_exists("just-finished").unwrap());
+
+        // With the protection disabled, the same task is evicted.
+        let (gc, storage, _temp_dir) = setup_gc(Duration::ZERO, Duration::from_secs(3600)).await;
+        create_finished_task(&storage, "just-finished", 1024).await;
+        gc.evict_task_space(1024).await.unwrap();
+        assert!(!storage.is_task_exists("just-finished").unwrap());
+    }
+
+    #[tokio::test]
+    async fn evict_skips_tasks_with_in_flight_downloads() {
+        let (gc, storage, _temp_dir) = setup_gc(Duration::ZERO, Duration::ZERO).await;
+        create_finished_task(&storage, "downloading", 1024).await;
+
+        let guard = storage.track_task_download("downloading");
+        gc.evict_task_space(1024).await.unwrap();
+        assert!(storage.is_task_exists("downloading").unwrap());
+
+        let tasks = storage.get_tasks().unwrap();
+        gc.evict_task_by_ttl(&tasks).await.unwrap();
+        assert!(storage.is_task_exists("downloading").unwrap());
+
+        drop(guard);
+        gc.evict_task_space(1024).await.unwrap();
+        assert!(!storage.is_task_exists("downloading").unwrap());
     }
 }

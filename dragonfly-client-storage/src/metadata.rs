@@ -72,6 +72,16 @@ pub struct Task {
 
     /// The time when the task downloads finished.
     pub finished_at: Option<NaiveDateTime>,
+
+    /// The last time when the task served an upload to another peer in this
+    /// process. Kept in memory only and never persisted.
+    #[serde(skip)]
+    pub last_upload_at: Option<NaiveDateTime>,
+
+    /// The count of in-flight piece downloads of the task in this process.
+    /// Kept in memory only and never persisted.
+    #[serde(skip)]
+    pub downloading_count: i64,
 }
 
 /// Implements the task database object.
@@ -92,9 +102,27 @@ impl Task {
         self.uploading_count > 0
     }
 
+    /// Returns whether the task has in-flight piece downloads.
+    pub fn is_downloading(&self) -> bool {
+        self.downloading_count > 0
+    }
+
+    /// Returns whether the task is being downloaded or uploaded.
+    pub fn is_active(&self) -> bool {
+        self.is_downloading() || self.is_uploading()
+    }
+
+    /// Returns the last time the task had download or upload activity.
+    pub fn last_active_at(&self) -> NaiveDateTime {
+        match self.last_upload_at {
+            Some(last_upload_at) => last_upload_at.max(self.updated_at),
+            None => self.updated_at,
+        }
+    }
+
     /// Returns whether the task is expired.
     pub fn is_expired(&self, ttl: Duration) -> bool {
-        self.updated_at + ttl < Utc::now().naive_utc()
+        self.last_active_at() + ttl < Utc::now().naive_utc()
     }
 
     /// Returns whether the page cache of the task needs to be dropped:
@@ -102,16 +130,18 @@ impl Task {
     /// within the idle timeout.
     pub fn need_drop_page_cache(&self, idle_timeout: Duration) -> bool {
         self.is_finished()
-            && !self.is_uploading()
-            && self.updated_at + idle_timeout < Utc::now().naive_utc()
+            && !self.is_active()
+            && self.last_active_at() + idle_timeout < Utc::now().naive_utc()
     }
 
-    /// Returns whether the task needs to be evicted: the download is
-    /// finished, failed, or has exceeded the download timeout.
+    /// Returns whether the task needs to be evicted: the task is not being
+    /// downloaded or uploaded, and the download is finished, failed, or has
+    /// exceeded the download timeout.
     pub fn need_evict(&self) -> bool {
-        self.is_finished()
-            || self.is_failed()
-            || self.updated_at + DEFAULT_DOWNLOAD_TASK_TIMEOUT < Utc::now().naive_utc()
+        !self.is_active()
+            && (self.is_finished()
+                || self.is_failed()
+                || self.last_active_at() + DEFAULT_DOWNLOAD_TASK_TIMEOUT < Utc::now().naive_utc())
     }
 
     /// Returns whether the task is prefetched.
@@ -651,6 +681,30 @@ struct UploadStats {
 
     /// The count of the task has been uploaded by other peers.
     pub uploaded_count: u64,
+
+    /// The last time when the task served an upload to another peer.
+    pub last_upload_at: Option<NaiveDateTime>,
+
+    /// The count of in-flight piece downloads of the task.
+    pub downloading_count: i64,
+}
+
+/// Tracks an in-flight piece download of a task and releases it on drop, so
+/// cancelled or failed downloads never leave the task marked as downloading.
+pub struct TaskDownloadGuard {
+    /// The ID of the task.
+    task_id: String,
+
+    /// The in-memory statistics of the tasks.
+    upload_stats: Arc<DashMap<String, UploadStats>>,
+}
+
+impl Drop for TaskDownloadGuard {
+    fn drop(&mut self) {
+        if let Some(mut stats) = self.upload_stats.get_mut(&self.task_id) {
+            stats.downloading_count = stats.downloading_count.saturating_sub(1);
+        }
+    }
 }
 
 /// Metadata manages the metadata of Task, Piece, PersistentCacheTask, etc.
@@ -661,8 +715,8 @@ where
     /// The underlying storage engine instance.
     db: E,
 
-    /// The in-memory upload statistics of the tasks.
-    upload_stats: DashMap<String, UploadStats>,
+    /// The in-memory upload and download statistics of the tasks.
+    upload_stats: Arc<DashMap<String, UploadStats>>,
 
     /// The in-memory upload statistics of the persistent tasks.
     persistent_task_upload_stats: DashMap<String, UploadStats>,
@@ -823,10 +877,9 @@ impl<E: StorageEngineOwned> Metadata<E> {
     /// Updates the in-memory upload statistics of the task when task uploads started.
     #[instrument(level = "debug", skip_all)]
     pub fn upload_task_started(&self, id: &str) {
-        self.upload_stats
-            .entry(id.to_string())
-            .or_default()
-            .uploading_count += 1;
+        let mut stats = self.upload_stats.entry(id.to_string()).or_default();
+        stats.uploading_count += 1;
+        stats.last_upload_at = Some(Utc::now().naive_utc());
     }
 
     /// Updates the in-memory upload statistics of the task when task uploads finished.
@@ -835,6 +888,7 @@ impl<E: StorageEngineOwned> Metadata<E> {
         let mut stats = self.upload_stats.entry(id.to_string()).or_default();
         stats.uploading_count = stats.uploading_count.saturating_sub(1);
         stats.uploaded_count += 1;
+        stats.last_upload_at = Some(Utc::now().naive_utc());
     }
 
     /// Updates the in-memory upload statistics of the task when the task uploads failed.
@@ -842,6 +896,21 @@ impl<E: StorageEngineOwned> Metadata<E> {
     pub fn upload_task_failed(&self, id: &str) {
         let mut stats = self.upload_stats.entry(id.to_string()).or_default();
         stats.uploading_count = stats.uploading_count.saturating_sub(1);
+        stats.last_upload_at = Some(Utc::now().naive_utc());
+    }
+
+    /// Marks the task as having an in-flight piece download until the returned
+    /// guard is dropped.
+    pub fn track_task_download(&self, id: &str) -> TaskDownloadGuard {
+        self.upload_stats
+            .entry(id.to_string())
+            .or_default()
+            .downloading_count += 1;
+
+        TaskDownloadGuard {
+            task_id: id.to_string(),
+            upload_stats: self.upload_stats.clone(),
+        }
     }
 
     /// Fills the in-memory upload statistics of the task into the metadata.
@@ -849,6 +918,8 @@ impl<E: StorageEngineOwned> Metadata<E> {
         if let Some(stats) = self.upload_stats.get(&task.id) {
             task.uploading_count = stats.uploading_count;
             task.uploaded_count += stats.uploaded_count;
+            task.last_upload_at = stats.last_upload_at;
+            task.downloading_count = stats.downloading_count;
         }
     }
 
@@ -1906,7 +1977,7 @@ impl Metadata<RocksdbStorageEngine> {
 
         Ok(Metadata {
             db,
-            upload_stats: DashMap::new(),
+            upload_stats: Arc::new(DashMap::new()),
             persistent_task_upload_stats: DashMap::new(),
             persistent_cache_task_upload_stats: DashMap::new(),
         })
@@ -1970,6 +2041,82 @@ mod tests {
             };
             assert_eq!(task.need_evict(), expected);
         }
+    }
+
+    #[test]
+    fn task_need_evict_skips_active_tasks() {
+        let now = Utc::now().naive_utc();
+        let finished = Task {
+            updated_at: now,
+            finished_at: Some(now),
+            ..Default::default()
+        };
+        assert!(finished.need_evict());
+        assert!(!Task {
+            uploading_count: 1,
+            ..finished.clone()
+        }
+        .need_evict());
+        assert!(!Task {
+            downloading_count: 1,
+            ..finished.clone()
+        }
+        .need_evict());
+
+        // A failed task with an in-flight download (e.g. a concurrent retry or
+        // prefetch) must not be evicted either.
+        let failed = Task {
+            updated_at: now,
+            failed_at: Some(now),
+            downloading_count: 1,
+            ..Default::default()
+        };
+        assert!(!failed.need_evict());
+    }
+
+    #[test]
+    fn upload_and_download_activity_update_task_liveness() {
+        let dir = tempdir().unwrap();
+        let metadata = metadata(dir.path());
+        let old = Utc::now().naive_utc() - chrono::Duration::hours(2);
+        let task_id = "active-task";
+        metadata
+            .download_task_started(task_id, 1024, 1024, None)
+            .unwrap();
+        metadata.download_task_finished(task_id).unwrap();
+
+        // Simulate a task downloaded long ago by checking expiry with a short TTL.
+        assert!(metadata
+            .get_task(task_id)
+            .unwrap()
+            .unwrap()
+            .is_expired(Duration::ZERO));
+
+        // An upload refreshes the in-memory activity time, so the task is no
+        // longer expired and is treated as recently active.
+        metadata.upload_task_started(task_id);
+        let task = metadata.get_task(task_id).unwrap().unwrap();
+        assert!(task.is_uploading());
+        assert!(!task.need_evict());
+        assert!(task.last_upload_at.is_some());
+        assert!(!task.is_expired(Duration::from_secs(60)));
+        assert!(task.last_active_at() > old);
+
+        metadata.upload_task_finished(task_id);
+        let task = metadata.get_task(task_id).unwrap().unwrap();
+        assert!(!task.is_uploading());
+        assert!(task.need_evict());
+        assert!(!task.is_expired(Duration::from_secs(60)));
+
+        // An in-flight download guard marks the task as downloading until dropped.
+        let guard = metadata.track_task_download(task_id);
+        let task = metadata.get_task(task_id).unwrap().unwrap();
+        assert!(task.is_downloading());
+        assert!(!task.need_evict());
+        drop(guard);
+        let task = metadata.get_task(task_id).unwrap().unwrap();
+        assert!(!task.is_downloading());
+        assert!(task.need_evict());
     }
 
     #[test]
