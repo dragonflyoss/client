@@ -278,6 +278,14 @@ pub enum DFError {
     CgroupsFSError(#[from] cgroups_rs::fs::error::Error),
 }
 
+impl DFError {
+    /// Returns whether the error is a deterministic 4xx backend error that
+    /// should not be retried with the same request headers.
+    pub fn is_permanent_backend_error(&self) -> bool {
+        matches!(self, DFError::BackendError(err) if err.is_permanent_client_error())
+    }
+}
+
 /// The error for send.
 impl<T> From<tokio::sync::mpsc::error::SendError<T>> for DFError {
     fn from(e: tokio::sync::mpsc::error::SendError<T>) -> Self {

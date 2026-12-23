@@ -624,6 +624,19 @@ impl Task {
             Err(err) => {
                 error!("download with scheduler error: {:?}", err);
 
+                // Fail fast on deterministic 4xx backend errors (e.g. an expired
+                // registry Bearer token): retrying from source with the same
+                // headers cannot succeed and would re-request pieces from scratch.
+                // Returning the error lets the caller re-authenticate and resume
+                // from the pieces already persisted in local storage.
+                if err.is_permanent_backend_error() {
+                    error!(
+                        "permanent backend error, skip downloading from source with the same request: {:?}",
+                        err
+                    );
+                    return Err(err);
+                }
+
                 // If disable back-to-source is true, return an error directly.
                 if request.disable_back_to_source {
                     error!(
@@ -1082,6 +1095,14 @@ impl Task {
 
                             // Wait for the latest message to be sent.
                             in_stream_tx.closed().await;
+
+                            // Propagate deterministic 4xx backend errors instead of
+                            // swallowing them, so download() does not fall back to
+                            // source with the same invalid or expired headers.
+                            if err.is_permanent_backend_error() {
+                                return Err(err);
+                            }
+
                             return Ok(finished_pieces);
                         }
                     };
@@ -1946,10 +1967,16 @@ impl Task {
                                 .await
                                 .unwrap_or_else(|err| error!("send DownloadPieceBackToSourceFailedRequest error: {:?}", err));
 
-                    // If the backend error with source, return the error.
-                    // It will stop the download from the source with scheduler
-                    // and download from the source directly from beginning.
-                    return Err(Error::BackendError(err));
+                    // For deterministic 4xx errors (e.g. expired credentials),
+                    // return the error so the download fails fast instead of
+                    // retrying from source with the same headers. For retryable
+                    // backend errors (5xx, 408, 429), return the finished pieces so
+                    // the fallback downloads only the remaining pieces.
+                    if err.is_permanent_client_error() {
+                        return Err(Error::BackendError(err));
+                    }
+
+                    return Ok(finished_pieces);
                 }
                 Err(Error::SendTimeout) => {
                     join_set.shutdown().await;
@@ -2000,10 +2027,11 @@ impl Task {
                                 .await
                                 .unwrap_or_else(|err| error!("send DownloadPieceBackToSourceFailedRequest error: {:?}", err));
 
-                    // If the unknown error, return the error.
-                    // It will stop the download from the source with scheduler
-                    // and download from the source directly from beginning.
-                    return Err(err);
+                    // For other errors (e.g. transient network or timeout errors),
+                    // return the finished pieces. It will stop the download from the
+                    // source with scheduler and download from the source directly
+                    // from middle.
+                    return Ok(finished_pieces);
                 }
             }
         }
@@ -2766,3 +2794,6 @@ mod tests {
         assert!(task.is_none());
     }
 }
+
+#[cfg(test)]
+mod download_tests;
