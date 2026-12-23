@@ -17,7 +17,7 @@
 use anyhow::Context;
 use bytesize::ByteSize;
 use clap::Parser;
-use dragonfly_client::announcer::SchedulerAnnouncer;
+use dragonfly_client::announcer::{reannounce::PersistedTaskReannouncer, SchedulerAnnouncer};
 use dragonfly_client::dynconfig::Dynconfig;
 use dragonfly_client::gc::GC;
 use dragonfly_client::grpc::{
@@ -432,6 +432,20 @@ async fn main() -> Result<(), anyhow::Error> {
     let mut stats_handle = tokio::spawn(async move { stats.run().await });
     let mut scheduler_announcer_handle =
         tokio::spawn(async move { scheduler_announcer.run().await });
+
+    // Re-announce persisted tasks in the background to restore P2P visibility of
+    // the kept local cache after restarts when enabled. It is a one-shot task
+    // that exits on completion or shutdown, so its handle is not monitored below.
+    let persisted_task_reannouncer = PersistedTaskReannouncer::new(
+        config.clone(),
+        id_generator.host_id(),
+        id_generator.clone(),
+        storage.clone(),
+        task.clone(),
+        shutdown.clone(),
+        shutdown_complete_tx.clone(),
+    );
+    tokio::spawn(async move { persisted_task_reannouncer.run().await });
     let mut gc_handle = tokio::spawn(async move { gc.run().await });
     let mut storage_tcp_handle = tokio::spawn(async move { storage_tcp_server.run().await });
     let mut storage_quic_handle = tokio::spawn(async move { storage_quic_server.run().await });

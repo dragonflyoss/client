@@ -698,6 +698,43 @@ impl Task {
         Ok(())
     }
 
+    /// Announces a finished task persisted in local storage to the scheduler with
+    /// the metadata_only flag, so the scheduler can schedule other peers to
+    /// download from this peer without downloading any piece.
+    ///
+    /// The persisted task metadata does not store the origin URL or request
+    /// headers, so they are left empty; the task is identified by its task ID and
+    /// its content length, piece length and piece count are reported for tasks
+    /// unknown to the scheduler.
+    #[instrument(skip_all)]
+    pub async fn announce_local_task(
+        &self,
+        task: &metadata::Task,
+        host_id: &str,
+        peer_id: &str,
+        timeout: Duration,
+    ) -> ClientResult<()> {
+        if !task.is_finished() {
+            return Err(Error::InvalidState("task is not finished".to_string()));
+        }
+
+        let request = Download {
+            r#type: dragonfly_api::common::v2::TaskType::Standard as i32,
+            piece_length: task.piece_length(),
+            actual_piece_length: task.piece_length(),
+            actual_content_length: task.content_length(),
+            actual_piece_count: task.piece_count(),
+            metadata_only: true,
+            ..Default::default()
+        };
+
+        tokio::time::timeout(
+            timeout,
+            self.download_partial_with_scheduler_from_local(task, host_id, peer_id, request),
+        )
+        .await?
+    }
+
     /// Downloads a task and announces the peer to the scheduler, even if all pieces are
     /// hit in the local cache.
     #[instrument(skip_all)]
