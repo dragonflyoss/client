@@ -621,6 +621,10 @@ impl Task {
             .await
         {
             Ok(finished_pieces) => finished_pieces,
+            Err(_) if download_progress_tx.is_closed() => {
+                info!("download is canceled by the client, skip downloading from source");
+                return Err(Error::DownloadCanceled);
+            }
             Err(err) => {
                 error!("download with scheduler error: {:?}", err);
 
@@ -671,6 +675,12 @@ impl Task {
             info!("all pieces are downloaded with scheduler");
             return Ok(());
         };
+
+        // Nobody is waiting for the remaining pieces, do not download them from the source.
+        if download_progress_tx.is_closed() {
+            info!("download is canceled by the client, skip downloading from source");
+            return Err(Error::DownloadCanceled);
+        }
 
         // If disable back-to-source is true, return an error directly.
         if request.disable_back_to_source {
@@ -984,6 +994,19 @@ impl Task {
                         return Ok(finished_pieces);
                     }
 
+                    // The remaining pieces are missing because the client is gone, not because the
+                    // parents failed. Rescheduling would block the healthy parents.
+                    if download_progress_tx.is_closed() {
+                        self.cancel_download_with_scheduler(
+                            task_id,
+                            host_id,
+                            peer_id,
+                            &in_stream_tx,
+                        )
+                        .await;
+                        return Err(Error::DownloadCanceled);
+                    }
+
                     // If not all pieces are downloaded, send the reschedule request.
                     match in_stream_tx
                         .send_timeout(
@@ -1017,6 +1040,18 @@ impl Task {
                 announce_peer_response::Response::NeedBackToSourceResponse(_) => {
                     // If the task need back to source, download the pieces from the source.
                     info!("need back to source response");
+
+                    // Do not start downloading from the source if the client is gone.
+                    if download_progress_tx.is_closed() {
+                        self.cancel_download_with_scheduler(
+                            task_id,
+                            host_id,
+                            peer_id,
+                            &in_stream_tx,
+                        )
+                        .await;
+                        return Err(Error::DownloadCanceled);
+                    }
 
                     // Send the download peer back-to-source request.
                     match in_stream_tx
@@ -1157,6 +1192,38 @@ impl Task {
         // If the stream is finished abnormally, return an error.
         error!("stream is finished abnormally");
         Ok(finished_pieces)
+    }
+
+    /// Tells the scheduler that the peer stops because the client is gone. The peer is
+    /// marked as failed, without blocking its parents or failing the task.
+    async fn cancel_download_with_scheduler(
+        &self,
+        task_id: &str,
+        host_id: &str,
+        peer_id: &str,
+        in_stream_tx: &Sender<AnnouncePeerRequest>,
+    ) {
+        info!("download is canceled by the client");
+        in_stream_tx
+            .send_timeout(
+                AnnouncePeerRequest {
+                    host_id: host_id.to_string(),
+                    task_id: task_id.to_string(),
+                    peer_id: peer_id.to_string(),
+                    request: Some(announce_peer_request::Request::DownloadPeerFailedRequest(
+                        DownloadPeerFailedRequest {
+                            description: Some(Error::DownloadCanceled.to_string()),
+                        },
+                    )),
+                },
+                REQUEST_TIMEOUT,
+            )
+            .await
+            .unwrap_or_else(|err| error!("send DownloadPeerFailedRequest failed: {:?}", err));
+        debug!("sent DownloadPeerFailedRequest");
+
+        // Wait for the latest message to be sent.
+        in_stream_tx.closed().await;
     }
 
     /// Announces a task that hits the local cache completely with the scheduler. It only
@@ -1358,6 +1425,11 @@ impl Task {
                 biased;
                 _ = interrupt.cancelled() => {
                     debug!("interrupt the piece collector");
+                    drop(piece_collector_rx);
+                    break;
+                }
+                _ = download_progress_tx.closed() => {
+                    debug!("client is gone, interrupt the piece collector");
                     drop(piece_collector_rx);
                     break;
                 }
@@ -2733,7 +2805,247 @@ impl Task {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dynconfig::Dynconfig;
+    use dragonfly_api::common::v2::Host;
+    use dragonfly_api::scheduler::v2::{
+        AnnouncePeerResponse, NeedBackToSourceResponse, NormalTaskResponse,
+    };
+    use futures::future::BoxFuture;
+    use std::convert::Infallible;
+    use std::task::{Context, Poll};
     use tempfile::tempdir;
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::body::Body;
+
+    /// A scheduler that only serves AnnouncePeer. It schedules the peer to the parent, and
+    /// lets the peer download from the source once the peer reschedules.
+    #[derive(Clone)]
+    struct MockScheduler {
+        parent: Peer,
+        requests: mpsc::UnboundedSender<announce_peer_request::Request>,
+    }
+
+    impl tonic::server::NamedService for MockScheduler {
+        const NAME: &'static str = "scheduler.v2.Scheduler";
+    }
+
+    impl tower::Service<http::Request<Body>> for MockScheduler {
+        type Response = http::Response<Body>;
+        type Error = Infallible;
+        type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+            let scheduler = self.clone();
+            Box::pin(async move {
+                let codec = tonic_prost::ProstCodec::default();
+                Ok(tonic::server::Grpc::new(codec)
+                    .streaming(scheduler, request)
+                    .await)
+            })
+        }
+    }
+
+    impl tonic::server::StreamingService<AnnouncePeerRequest> for MockScheduler {
+        type Response = AnnouncePeerResponse;
+        type ResponseStream = ReceiverStream<Result<AnnouncePeerResponse, Status>>;
+        type Future = BoxFuture<'static, Result<tonic::Response<Self::ResponseStream>, Status>>;
+
+        fn call(
+            &mut self,
+            request: Request<tonic::Streaming<AnnouncePeerRequest>>,
+        ) -> Self::Future {
+            use announce_peer_request::Request::*;
+
+            let scheduler = self.clone();
+            Box::pin(async move {
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    let mut stream = request.into_inner();
+                    while let Ok(Some(message)) = stream.message().await {
+                        let request = message.request.unwrap();
+                        scheduler.requests.send(request.clone()).unwrap();
+
+                        let response = match request {
+                            RegisterPeerRequest(_) => {
+                                announce_peer_response::Response::NormalTaskResponse(
+                                    NormalTaskResponse {
+                                        candidate_parents: vec![scheduler.parent.clone()],
+                                    },
+                                )
+                            }
+                            ReschedulePeerRequest(_) => {
+                                announce_peer_response::Response::NeedBackToSourceResponse(
+                                    NeedBackToSourceResponse::default(),
+                                )
+                            }
+                            DownloadPeerFailedRequest(_)
+                            | DownloadPeerBackToSourceFailedRequest(_) => return,
+                            _ => continue,
+                        };
+
+                        tx.send(Ok(AnnouncePeerResponse {
+                            response: Some(response),
+                        }))
+                        .await
+                        .unwrap();
+                    }
+                });
+
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            })
+        }
+    }
+
+    fn rate_limiter() -> Arc<RateLimiter> {
+        Arc::new(RateLimiter::builder().initial(4096).max(4096).build())
+    }
+
+    #[tokio::test]
+    async fn download_stops_without_rescheduling_when_the_client_is_gone() {
+        let dir = tempdir().unwrap();
+
+        // The parent accepts the connections without sending a piece, until it is stopped.
+        let parent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let parent_port = parent.local_addr().unwrap().port() as i32;
+        let parent = tokio::spawn(async move {
+            let mut streams = Vec::new();
+            while let Ok((stream, _)) = parent.accept().await {
+                streams.push(stream);
+            }
+        });
+
+        // The source must not be connected.
+        let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source_addr = source.local_addr().unwrap();
+
+        let (requests_tx, mut requests_rx) = mpsc::unbounded_channel();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let scheduler_addr = listener.local_addr().unwrap();
+        let (_health_reporter, health_service) = tonic_health::server::health_reporter();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(health_service)
+                .add_service(MockScheduler {
+                    parent: Peer {
+                        id: "parent".to_string(),
+                        host: Some(Host {
+                            ip: "127.0.0.1".to_string(),
+                            port: parent_port,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    requests: requests_tx,
+                })
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+
+        let dynconfig_path = dir.path().join("dynconfig.yaml");
+        std::fs::write(
+            &dynconfig_path,
+            format!("scheduler:\n  addrs:\n    - {scheduler_addr}\n"),
+        )
+        .unwrap();
+
+        let mut config = Config::default();
+        config.download.collected_piece_timeout = Duration::from_secs(1);
+        let config = Arc::new(config);
+        let (shutdown_complete_tx, _shutdown_complete_rx) = mpsc::unbounded_channel();
+        let dynconfig = Dynconfig::new(
+            config.clone(),
+            dynconfig_path,
+            shutdown::Shutdown::new(),
+            shutdown_complete_tx.clone(),
+        )
+        .await
+        .unwrap();
+
+        let storage = Arc::new(
+            Storage::new(config.clone(), dir.path(), dir.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+        let task_manager = Task::new(
+            config.clone(),
+            Arc::new(IDGenerator::new(
+                "127.0.0.1".to_string(),
+                "localhost".to_string(),
+                false,
+            )),
+            storage.clone(),
+            Arc::new(
+                SchedulerClient::new(config.clone(), Arc::new(dynconfig))
+                    .await
+                    .unwrap(),
+            ),
+            Arc::new(BackendFactory::new(config.clone(), None).unwrap()),
+            rate_limiter(),
+            rate_limiter(),
+            rate_limiter(),
+            shutdown::Shutdown::new(),
+            shutdown_complete_tx,
+        )
+        .unwrap();
+
+        let task_id = "d3add1f66b0d0b8083f14479d6e181ec9e2b34cf07d4a1a2ee2fcf51d3a3f14a";
+        let task = storage
+            .download_task_started(task_id, 1024, 4096, None)
+            .await
+            .unwrap();
+
+        let (download_progress_tx, download_progress_rx) = mpsc::channel(4);
+        let download = tokio::spawn(async move {
+            let request = Download {
+                url: format!("http://{source_addr}/file"),
+                scheduling_policy: SchedulingPolicy::Always as i32,
+                ..Default::default()
+            };
+
+            task_manager
+                .download(&task, "host", "peer", request, download_progress_tx)
+                .await
+        });
+
+        // The client goes away while the peer is downloading from the parent.
+        let mut requests = Vec::new();
+        while !matches!(
+            requests.last(),
+            Some(announce_peer_request::Request::DownloadPeerStartedRequest(
+                _
+            ))
+        ) {
+            requests.push(requests_rx.recv().await.unwrap());
+        }
+        drop(download_progress_rx);
+        parent.abort();
+
+        let result = timeout(Duration::from_secs(10), download)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, Err(Error::DownloadCanceled)), "{result:?}");
+
+        // The parent is not blocked, the scheduler only learns that the peer stopped.
+        let request = requests_rx.recv().await.unwrap();
+        assert!(
+            matches!(
+                request,
+                announce_peer_request::Request::DownloadPeerFailedRequest(_)
+            ),
+            "{request:?}"
+        );
+        assert!(requests_rx.try_recv().is_err());
+        assert!(timeout(Duration::from_millis(100), source.accept())
+            .await
+            .is_err());
+        assert!(!storage.get_task(task_id).unwrap().unwrap().is_failed());
+    }
 
     #[tokio::test]
     async fn delete_task_removes_the_task_from_storage() {
