@@ -69,7 +69,7 @@ jobs:
           tool: cargo-deb@2.10.0
 
       - name: Install cargo-generate-rpm
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87
         with:
           tool: cargo-generate-rpm@0.16.0
 
