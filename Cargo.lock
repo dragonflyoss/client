@@ -1342,9 +1342,9 @@ dependencies = [
 
 [[package]]
 name = "dragonfly-api"
-version = "2.3.17"
+version = "2.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7028d66ee5591fd6a6ea836e522b12a260b0647c0f6f85ee570e0080ad03494a"
+checksum = "e28eca62df6eeafdb8337b34be0cd2354aaf6ec201ff3057b79c292508ac88bc"
 dependencies = [
  "prost 0.14.4",
  "prost-types",
@@ -2452,7 +2452,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.5.9",
+ "socket2 0.6.7",
  "system-configuration",
  "tokio",
  "tower-service",
@@ -4504,7 +4504,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2 0.5.9",
+ "socket2 0.6.7",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
@@ -4545,7 +4545,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.5.9",
+ "socket2 0.6.7",
  "tracing",
  "windows-sys 0.59.0",
 ]
