@@ -1981,6 +1981,45 @@ mod tests {
     }
 
     #[test]
+    fn make_error_response_preserves_repeated_headers() {
+        let mut extra = http::HeaderMap::new();
+        extra.append(
+            http::header::SET_COOKIE,
+            http::HeaderValue::from_static("a=1; Path=/"),
+        );
+        extra.append(
+            http::header::SET_COOKIE,
+            http::HeaderValue::from_static("b=2; HttpOnly"),
+        );
+        extra.append(
+            http::header::HeaderName::from_static(header::DRAGONFLY_ERROR_TYPE_HEADER),
+            http::HeaderValue::from_static("proxy"),
+        );
+
+        let response = make_error_response(
+            header::ErrorType::Backend,
+            http::StatusCode::BAD_GATEWAY,
+            Some(extra),
+        );
+        assert_eq!(response.status(), http::StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::DRAGONFLY_ERROR_TYPE_HEADER)
+                .unwrap(),
+            header::ErrorType::Backend.as_str()
+        );
+
+        let cookies: Vec<&str> = response
+            .headers()
+            .get_all(http::header::SET_COOKIE)
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(cookies, vec!["a=1; Path=/", "b=2; HttpOnly"]);
+    }
+
+    #[test]
     fn make_download_request_headers_preserves_repeated_headers_and_strips_host() {
         let mut headers = http::HeaderMap::new();
         headers.insert(

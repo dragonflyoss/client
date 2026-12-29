@@ -1677,9 +1677,7 @@ impl Task {
         let task_id = task.id.as_str();
 
         // Convert the header.
-        let request_header: HeaderMap = (&request.request_header)
-            .try_into()
-            .or_err(ErrorType::ParseError)?;
+        let request_header: HeaderMap = hashmap_to_headermap(&request.request_header)?;
 
         // Initialize the finished pieces.
         let mut finished_pieces: Vec<metadata::Piece> = Vec::new();
@@ -2267,9 +2265,7 @@ impl Task {
         let task_id = task.id.as_str();
 
         // Convert the header.
-        let request_header: HeaderMap = (&request.request_header)
-            .try_into()
-            .or_err(ErrorType::ParseError)?;
+        let request_header: HeaderMap = hashmap_to_headermap(&request.request_header)?;
 
         // Initialize the finished pieces.
         let mut finished_pieces: Vec<metadata::Piece> = Vec::new();

@@ -44,6 +44,9 @@ fn header_value_separator(name: &str) -> &'static str {
 }
 
 /// Converts a headermap to a hashmap, preserving repeated header values.
+///
+/// Repeated values are joined with `", "` for most headers, `"; "` for `Cookie`,
+/// and `"\n"` for `Set-Cookie`.
 pub fn headermap_to_hashmap(header: &HeaderMap<HeaderValue>) -> HashMap<String, String> {
     let mut hashmap: HashMap<String, String> = HashMap::with_capacity(header.len());
     for name in header.keys() {
@@ -70,6 +73,10 @@ pub fn headermap_to_hashmap(header: &HeaderMap<HeaderValue>) -> HashMap<String, 
 }
 
 /// Converts a hashmap to a headermap.
+///
+/// Values encoded by [`headermap_to_hashmap`] or [`header_vec_to_hashmap`] use `", "` for most
+/// headers, `"; "` for `Cookie`, and `"\n"` for `Set-Cookie`; `Set-Cookie` entries are split on
+/// `"\n"` and appended as separate header lines.
 pub fn hashmap_to_headermap(header: &HashMap<String, String>) -> Result<HeaderMap<HeaderValue>> {
     let mut headermap = HeaderMap::with_capacity(header.len());
     for (k, v) in header {
@@ -90,6 +97,9 @@ pub fn hashmap_to_headermap(header: &HashMap<String, String>) -> Result<HeaderMa
 }
 
 /// Converts a vector of header string to a hashmap, preserving repeated header values.
+///
+/// Repeated values (matched case-insensitively) are joined with `", "` for most headers, `"; "`
+/// for `Cookie`, and `"\n"` for `Set-Cookie`.
 pub fn header_vec_to_hashmap(raw_header: Vec<String>) -> Result<HashMap<String, String>> {
     let mut header: HashMap<String, String> = HashMap::with_capacity(raw_header.len());
     let mut canonical_keys: HashMap<String, String> = HashMap::with_capacity(raw_header.len());
