@@ -707,6 +707,41 @@ impl Drop for TaskDownloadGuard {
     }
 }
 
+/// Tracks an in-flight piece upload of a task for the whole lifetime of the
+/// piece reader (including zero-copy sends), and releases it on drop so the
+/// task stays marked as uploading while its bytes are still being streamed.
+pub struct TaskUploadGuard {
+    /// The ID of the task.
+    task_id: String,
+
+    /// The in-memory statistics of the tasks.
+    upload_stats: Arc<DashMap<String, UploadStats>>,
+
+    /// Whether the piece reader was opened successfully, so the upload is
+    /// counted in `uploaded_count` when the guard is dropped.
+    succeeded: bool,
+}
+
+impl TaskUploadGuard {
+    /// Marks the upload as having successfully opened the piece reader, so it
+    /// is counted in `uploaded_count` when the guard is dropped.
+    pub fn mark_succeeded(&mut self) {
+        self.succeeded = true;
+    }
+}
+
+impl Drop for TaskUploadGuard {
+    fn drop(&mut self) {
+        if let Some(mut stats) = self.upload_stats.get_mut(&self.task_id) {
+            stats.uploading_count = stats.uploading_count.saturating_sub(1);
+            if self.succeeded {
+                stats.uploaded_count += 1;
+            }
+            stats.last_upload_at = Some(Utc::now().naive_utc());
+        }
+    }
+}
+
 /// Metadata manages the metadata of Task, Piece, PersistentCacheTask, etc.
 pub struct Metadata<E = RocksdbStorageEngine>
 where
@@ -874,29 +909,19 @@ impl<E: StorageEngineOwned> Metadata<E> {
         Ok(task)
     }
 
-    /// Updates the in-memory upload statistics of the task when task uploads started.
+    /// Marks the task as having an in-flight piece upload until the returned
+    /// guard is dropped (normally held by the piece reader).
     #[instrument(level = "debug", skip_all)]
-    pub fn upload_task_started(&self, id: &str) {
+    pub fn track_task_upload(&self, id: &str) -> TaskUploadGuard {
         let mut stats = self.upload_stats.entry(id.to_string()).or_default();
         stats.uploading_count += 1;
         stats.last_upload_at = Some(Utc::now().naive_utc());
-    }
 
-    /// Updates the in-memory upload statistics of the task when task uploads finished.
-    #[instrument(level = "debug", skip_all)]
-    pub fn upload_task_finished(&self, id: &str) {
-        let mut stats = self.upload_stats.entry(id.to_string()).or_default();
-        stats.uploading_count = stats.uploading_count.saturating_sub(1);
-        stats.uploaded_count += 1;
-        stats.last_upload_at = Some(Utc::now().naive_utc());
-    }
-
-    /// Updates the in-memory upload statistics of the task when the task uploads failed.
-    #[instrument(level = "debug", skip_all)]
-    pub fn upload_task_failed(&self, id: &str) {
-        let mut stats = self.upload_stats.entry(id.to_string()).or_default();
-        stats.uploading_count = stats.uploading_count.saturating_sub(1);
-        stats.last_upload_at = Some(Utc::now().naive_utc());
+        TaskUploadGuard {
+            task_id: id.to_string(),
+            upload_stats: self.upload_stats.clone(),
+            succeeded: false,
+        }
     }
 
     /// Marks the task as having an in-flight piece download until the returned
@@ -2094,7 +2119,7 @@ mod tests {
 
         // An upload refreshes the in-memory activity time, so the task is no
         // longer expired and is treated as recently active.
-        metadata.upload_task_started(task_id);
+        let upload_guard = metadata.track_task_upload(task_id);
         let task = metadata.get_task(task_id).unwrap().unwrap();
         assert!(task.is_uploading());
         assert!(!task.need_evict());
@@ -2102,7 +2127,7 @@ mod tests {
         assert!(!task.is_expired(Duration::from_secs(60)));
         assert!(task.last_active_at() > old);
 
-        metadata.upload_task_finished(task_id);
+        drop(upload_guard);
         let task = metadata.get_task(task_id).unwrap().unwrap();
         assert!(!task.is_uploading());
         assert!(task.need_evict());
@@ -2337,21 +2362,22 @@ mod tests {
         assert!(task.is_finished());
         assert!(!task.is_failed());
 
-        metadata.upload_task_started(TASK_ID);
+        let mut upload_guard = metadata.track_task_upload(TASK_ID);
         let task = metadata.get_task(TASK_ID).unwrap().unwrap();
         assert_eq!(task.uploading_count, 1);
         assert!(task.is_uploading());
 
-        metadata.upload_task_finished(TASK_ID);
+        upload_guard.mark_succeeded();
+        drop(upload_guard);
         let task = metadata.get_task(TASK_ID).unwrap().unwrap();
         assert_eq!(task.uploading_count, 0);
         assert_eq!(task.uploaded_count, 1);
 
-        metadata.upload_task_started(TASK_ID);
+        let upload_guard = metadata.track_task_upload(TASK_ID);
         let task = metadata.get_task(TASK_ID).unwrap().unwrap();
         assert_eq!(task.uploading_count, 1);
 
-        metadata.upload_task_failed(TASK_ID);
+        drop(upload_guard);
         let task = metadata.get_task(TASK_ID).unwrap().unwrap();
         assert_eq!(task.uploading_count, 0);
         assert_eq!(task.uploaded_count, 1);

@@ -21,8 +21,9 @@ use dragonfly_client_core::Result;
 use dragonfly_client_storage::{metadata, Storage};
 use dragonfly_client_util::shutdown;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
-use tracing::{debug, error, info, instrument};
+use tracing::{debug, error, info, instrument, warn};
 
 /// Garbage collector for dfdaemon.
 pub struct GC {
@@ -233,6 +234,43 @@ impl GC {
 
         let min_task_age = self.config.gc.policy.min_task_age;
         let now = chrono::Utc::now().naive_utc();
+        let mut evicted_space = self
+            .evict_task_space_pass(&tasks, need_evict_space, min_task_age, now)
+            .await?;
+
+        // If respecting min_task_age did not free enough space (e.g. a small
+        // disk filled up by a burst of recent tasks), fall back to evicting the
+        // least recently active recent tasks so the disk does not fill up.
+        // Tasks with in-flight downloads or uploads are still skipped.
+        if evicted_space < need_evict_space && !min_task_age.is_zero() {
+            warn!(
+                "evicted {} bytes < needed {} bytes with min task age {:?}, falling back to recent tasks",
+                evicted_space, need_evict_space, min_task_age
+            );
+            evicted_space += self
+                .evict_task_space_pass(
+                    &tasks,
+                    need_evict_space - evicted_space,
+                    Duration::ZERO,
+                    now,
+                )
+                .await?;
+        }
+
+        info!("evict total size {}", evicted_space);
+        Ok(())
+    }
+
+    /// Runs a single LRU eviction pass over `tasks` (sorted by last activity
+    /// ascending), skipping active tasks and tasks active within `min_task_age`,
+    /// and returns the number of bytes evicted.
+    async fn evict_task_space_pass(
+        &self,
+        tasks: &[metadata::Task],
+        need_evict_space: u64,
+        min_task_age: Duration,
+        now: chrono::NaiveDateTime,
+    ) -> Result<u64> {
         let mut evicted_space = 0;
         for task in tasks {
             // Evict enough space.
@@ -286,8 +324,7 @@ impl GC {
             info!("delete task {} from scheduler", task.id);
         }
 
-        info!("evict total size {}", evicted_space);
-        Ok(())
+        Ok(evicted_space)
     }
 
     /// Evicts tasks by image whose tasks do not exist and have exceeded the download
@@ -563,7 +600,6 @@ impl GC {
 mod tests {
     use super::*;
     use crate::dynconfig::Dynconfig;
-    use std::time::Duration;
     use tempfile::tempdir;
     use tokio::net::TcpListener;
     use tokio_stream::wrappers::TcpListenerStream;
@@ -693,19 +729,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn evict_task_space_skips_tasks_within_min_task_age() {
+    async fn evict_task_space_prefers_tasks_older_than_min_task_age() {
         let (gc, storage, _temp_dir) =
-            setup_gc(Duration::from_secs(3600), Duration::from_secs(3600)).await;
-        create_finished_task(&storage, "just-finished", 1024).await;
+            setup_gc(Duration::from_millis(500), Duration::from_secs(3600)).await;
+        create_finished_task(&storage, "old", 1024).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        create_finished_task(&storage, "recent", 1024).await;
 
+        // "old" is beyond min_task_age while "recent" is protected in the
+        // first pass, so only "old" is evicted.
         gc.evict_task_space(1024).await.unwrap();
-        assert!(storage.is_task_exists("just-finished").unwrap());
-
-        // With the protection disabled, the same task is evicted.
-        let (gc, storage, _temp_dir) = setup_gc(Duration::ZERO, Duration::from_secs(3600)).await;
-        create_finished_task(&storage, "just-finished", 1024).await;
-        gc.evict_task_space(1024).await.unwrap();
-        assert!(!storage.is_task_exists("just-finished").unwrap());
+        assert!(!storage.is_task_exists("old").unwrap());
+        assert!(storage.is_task_exists("recent").unwrap());
     }
 
     #[tokio::test]
@@ -724,5 +759,51 @@ mod tests {
         drop(guard);
         gc.evict_task_space(1024).await.unwrap();
         assert!(!storage.is_task_exists("downloading").unwrap());
+    }
+
+    #[tokio::test]
+    async fn evict_task_space_skips_task_while_piece_reader_is_open() {
+        let (gc, storage, _temp_dir) = setup_gc(Duration::ZERO, Duration::from_secs(3600)).await;
+        create_finished_task(&storage, "streaming", 1024).await;
+
+        // The reader is still open (no bytes read yet), so the task must stay
+        // marked as uploading and must not be evicted even with min_task_age=0.
+        let (_piece, reader) = storage
+            .upload_piece("streaming-0", "streaming", None)
+            .await
+            .unwrap();
+        let task = storage.get_task("streaming").unwrap().unwrap();
+        assert!(task.is_uploading());
+
+        gc.evict_task_space(1024).await.unwrap();
+        assert!(storage.is_task_exists("streaming").unwrap());
+
+        drop(reader);
+        let task = storage.get_task("streaming").unwrap().unwrap();
+        assert!(!task.is_uploading());
+        gc.evict_task_space(1024).await.unwrap();
+        assert!(!storage.is_task_exists("streaming").unwrap());
+    }
+
+    #[tokio::test]
+    async fn evict_task_space_falls_back_to_recent_tasks_when_needed() {
+        let (gc, storage, _temp_dir) =
+            setup_gc(Duration::from_secs(3600), Duration::from_secs(3600)).await;
+        create_finished_task(&storage, "downloading", 1024).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        create_finished_task(&storage, "older", 1024).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        create_finished_task(&storage, "newer", 1024).await;
+
+        // All tasks are within min_task_age, so the first pass frees nothing;
+        // the fallback pass still skips the oldest task because it has an
+        // in-flight download, evicts the next least recently active ("older"),
+        // and keeps "newer".
+        let guard = storage.track_task_download("downloading");
+        gc.evict_task_space(1024).await.unwrap();
+        assert!(!storage.is_task_exists("older").unwrap());
+        assert!(storage.is_task_exists("newer").unwrap());
+        assert!(storage.is_task_exists("downloading").unwrap());
+        drop(guard);
     }
 }
