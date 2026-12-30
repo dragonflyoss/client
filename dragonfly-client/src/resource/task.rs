@@ -630,7 +630,7 @@ impl Task {
                         "download back-to-source is disabled, download with scheduler error: {:?}",
                         err
                     );
-                    return Err(Error::Unknown("download failed".to_string()));
+                    return Err(err);
                 };
 
                 // Download the pieces from the source.
@@ -1013,6 +1013,13 @@ impl Task {
                             return Ok(finished_pieces);
                         }
                     };
+                }
+                announce_peer_response::Response::NeedBackToSourceResponse(_)
+                    if request.disable_back_to_source =>
+                {
+                    return Err(Error::Unknown(
+                        "scheduler requested back-to-source, but back-to-source is disabled".into(),
+                    ));
                 }
                 announce_peer_response::Response::NeedBackToSourceResponse(_) => {
                     // If the task need back to source, download the pieces from the source.
