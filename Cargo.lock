@@ -1558,6 +1558,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dragonfly-client-rdma"
+version = "1.5.15"
+dependencies = [
+ "cc",
+ "pkg-config",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "dragonfly-client-request"
 version = "1.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1610,10 +1621,12 @@ dependencies = [
  "dragonfly-client-config",
  "dragonfly-client-core",
  "dragonfly-client-metric",
+ "dragonfly-client-rdma",
  "dragonfly-client-util",
  "fs2",
  "futures",
  "leaky-bucket",
+ "lru",
  "prost-wkt-types",
  "quinn",
  "reqwest 0.12.28",
@@ -2452,7 +2465,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.6.5",
+ "socket2 0.5.9",
  "system-configuration",
  "tokio",
  "tower-service",
@@ -4504,7 +4517,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2 0.6.5",
+ "socket2 0.5.9",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
@@ -4545,7 +4558,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.5",
+ "socket2 0.5.9",
  "tracing",
  "windows-sys 0.59.0",
 ]
