@@ -1736,6 +1736,7 @@ impl Task {
                 download_progress_tx: Sender<Result<DownloadTaskResponse, Status>>,
                 in_stream_tx: Sender<AnnouncePeerRequest>,
                 finished_pieces: Arc<Mutex<Vec<metadata::Piece>>>,
+                interrupt: Arc<AtomicBool>,
                 object_storage: Option<ObjectStorage>,
                 hdfs: Option<Hdfs>,
                 hugging_face: Option<HuggingFace>,
@@ -1762,7 +1763,11 @@ impl Task {
                         model_scope,
                         open_csg,
                     )
-                    .await?;
+                    .await
+                    // Set the interrupt before `permit` is released on return,
+                    // so the dispatch loop cannot acquire the freed permit and
+                    // spawn another piece before observing the failure.
+                    .inspect_err(|_| interrupt.store(true, Ordering::SeqCst))?;
 
                 // Release the permit once the piece is written, so a slow scheduler does not stall
                 // the other pieces. Keep it while the piece content is held in memory.
@@ -1923,6 +1928,7 @@ impl Task {
                         download_progress_tx,
                         in_stream_tx,
                         finished_pieces,
+                        interrupt.clone(),
                         object_storage,
                         hdfs,
                         hugging_face,
