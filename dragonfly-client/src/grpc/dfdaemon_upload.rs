@@ -85,6 +85,9 @@ use url::Url;
 use super::interceptor::{ExtractTracingInterceptor, InjectTracingInterceptor};
 use super::middleware::rate_limit;
 
+/// Initial metadata on piece sync streams carrying a live Vortex RDMA v2 endpoint.
+pub const RDMA_V2_ADDRESS: &str = "dragonfly-rdma-v2-address";
+
 /// The interval for re-checking the interested pieces when none of them is in-flight,
 /// since a piece whose download has not started has no notifier to subscribe to.
 const DEFAULT_WAIT_FOR_PIECE_FINISHED_INTERVAL: Duration = Duration::from_millis(100);
@@ -101,6 +104,9 @@ pub struct DfdaemonUploadServer {
 
     /// Address of the gRPC server.
     addr: SocketAddr,
+
+    /// The bound RDMA storage endpoint.
+    rdma_addr: Option<SocketAddr>,
 
     /// Task manager.
     task: Arc<task::Task>,
@@ -131,6 +137,7 @@ impl DfdaemonUploadServer {
     pub fn new(
         config: Arc<Config>,
         addr: SocketAddr,
+        rdma_addr: Option<SocketAddr>,
         task: Arc<task::Task>,
         persistent_task: Arc<persistent_task::PersistentTask>,
         persistent_cache_task: Arc<persistent_cache_task::PersistentCacheTask>,
@@ -142,6 +149,7 @@ impl DfdaemonUploadServer {
         Self {
             config,
             addr,
+            rdma_addr,
             task,
             persistent_task,
             persistent_cache_task,
@@ -156,6 +164,7 @@ impl DfdaemonUploadServer {
     pub async fn run(&mut self, grpc_server_started_barrier: Arc<Barrier>) -> ClientResult<()> {
         let service = DfdaemonUploadGRPCServer::with_interceptor(
             DfdaemonUploadServerHandler {
+                rdma_addr: self.rdma_addr,
                 config: self.config.clone(),
                 socket_path: self.config.download.server.socket_path.clone(),
                 task: self.task.clone(),
@@ -232,6 +241,9 @@ impl DfdaemonUploadServer {
 
 /// The handler of the dfdaemon upload grpc service.
 pub struct DfdaemonUploadServerHandler {
+    /// The bound RDMA storage endpoint.
+    rdma_addr: Option<SocketAddr>,
+
     /// The configuration of the dfdaemon.
     config: Arc<Config>,
 
@@ -249,6 +261,20 @@ pub struct DfdaemonUploadServerHandler {
 
     /// System interface for monitoring.
     system_monitor: Arc<SystemMonitor>,
+}
+
+impl DfdaemonUploadServerHandler {
+    fn sync_response<T>(&self, stream: T) -> Response<T> {
+        let mut response = Response::new(stream);
+        if let Some(addr) = self.rdma_addr {
+            let value = addr
+                .to_string()
+                .parse()
+                .expect("socket addresses are valid gRPC metadata");
+            response.metadata_mut().insert(RDMA_V2_ADDRESS, value);
+        }
+        response
+    }
 }
 
 /// Dfdaemon upload server handler implements the dfdaemon upload grpc service.
@@ -1204,7 +1230,7 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
             .in_current_span(),
         );
 
-        Ok(Response::new(ReceiverStream::new(out_stream_rx)))
+        Ok(self.sync_response(ReceiverStream::new(out_stream_rx)))
     }
 
     /// The stream of the sync host response.
@@ -2008,7 +2034,7 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
             .in_current_span(),
         );
 
-        Ok(Response::new(ReceiverStream::new(out_stream_rx)))
+        Ok(self.sync_response(ReceiverStream::new(out_stream_rx)))
     }
 
     /// Download persistent cache taskx stream is the stream of the download persistent cache task response.
@@ -2614,7 +2640,7 @@ impl DfdaemonUpload for DfdaemonUploadServerHandler {
             .in_current_span(),
         );
 
-        Ok(Response::new(ReceiverStream::new(out_stream_rx)))
+        Ok(self.sync_response(ReceiverStream::new(out_stream_rx)))
     }
 
     /// The stream of the download cache task response.

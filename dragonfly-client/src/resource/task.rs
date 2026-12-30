@@ -57,7 +57,6 @@ use dragonfly_client_util::{
     shutdown,
 };
 use futures::future::select_all;
-use leaky_bucket::RateLimiter;
 use reqwest::header::HeaderMap;
 use std::net::IpAddr;
 use std::path::Path;
@@ -120,9 +119,7 @@ impl Task {
         storage: Arc<Storage>,
         scheduler_client: Arc<SchedulerClient>,
         backend_factory: Arc<BackendFactory>,
-        download_bandwidth_limiter: Arc<RateLimiter>,
-        prefetch_bandwidth_limiter: Arc<RateLimiter>,
-        back_to_source_bandwidth_limiter: Arc<RateLimiter>,
+        piece: Arc<piece::Piece>,
         shutdown: shutdown::Shutdown,
         shutdown_complete_tx: mpsc::UnboundedSender<()>,
     ) -> ClientResult<Self> {
@@ -132,14 +129,7 @@ impl Task {
             storage: storage.clone(),
             scheduler_client: scheduler_client.clone(),
             backend_factory: backend_factory.clone(),
-            piece: Arc::new(piece::Piece::new(
-                config.clone(),
-                storage.clone(),
-                backend_factory.clone(),
-                download_bandwidth_limiter,
-                prefetch_bandwidth_limiter,
-                back_to_source_bandwidth_limiter,
-            )?),
+            piece,
             parent_selector: Arc::new(ParentSelector::new(
                 config.clone(),
                 id_generator.clone(),
@@ -630,7 +620,7 @@ impl Task {
                         "download back-to-source is disabled, download with scheduler error: {:?}",
                         err
                     );
-                    return Err(Error::Unknown("download failed".to_string()));
+                    return Err(err);
                 };
 
                 // Download the pieces from the source.
@@ -1014,6 +1004,13 @@ impl Task {
                         }
                     };
                 }
+                announce_peer_response::Response::NeedBackToSourceResponse(_)
+                    if request.disable_back_to_source =>
+                {
+                    return Err(Error::Unknown(
+                        "scheduler requested back-to-source, but back-to-source is disabled".into(),
+                    ));
+                }
                 announce_peer_response::Response::NeedBackToSourceResponse(_) => {
                     // If the task need back to source, download the pieces from the source.
                     info!("need back to source response");
@@ -1332,6 +1329,7 @@ impl Task {
                     download_ip: None,
                     download_tcp_port: None,
                     download_quic_port: None,
+                    download_rdma_addr: None,
                 })
                 .collect(),
         )
@@ -1383,7 +1381,6 @@ impl Task {
                 finished_pieces: Arc<Mutex<Vec<metadata::Piece>>>,
                 is_prefetch: bool,
                 need_piece_content: bool,
-                protocol: String,
                 parent_selector: Arc<ParentSelector>,
                 permit: OwnedSemaphorePermit,
             ) -> ClientResult<metadata::Piece> {
@@ -1584,8 +1581,8 @@ impl Task {
                     });
 
                 debug!(
-                    "finished piece {} from parent {:?} using protocol {}",
-                    piece_id, metadata.parent_id, protocol,
+                    "finished piece {} from parent {:?}",
+                    piece_id, metadata.parent_id,
                 );
 
                 let mut finished_pieces = finished_pieces.lock().await;
@@ -1602,7 +1599,6 @@ impl Task {
             let in_stream_tx = in_stream_tx.clone();
             let interrupt = interrupt.clone();
             let finished_pieces = finished_pieces.clone();
-            let protocol = self.config.download.protocol.clone();
             let parent_selector = self.parent_selector.clone();
             let permit = semaphore.clone().acquire_owned().await.unwrap();
             join_set.spawn(
@@ -1622,7 +1618,6 @@ impl Task {
                         finished_pieces,
                         is_prefetch,
                         need_piece_content,
-                        protocol,
                         parent_selector,
                         permit,
                     )

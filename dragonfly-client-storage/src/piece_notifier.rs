@@ -30,7 +30,34 @@ use tokio::sync::Notify;
 #[derive(Default)]
 pub(crate) struct PieceNotifier {
     /// The notifiers of the in-flight pieces, keyed by the piece id.
-    notifiers: DashMap<String, Arc<Notify>>,
+    notifiers: Arc<DashMap<String, InFlightPiece>>,
+}
+
+#[derive(Default)]
+struct InFlightPiece {
+    notifier: Arc<Notify>,
+    writes: usize,
+    // The download ended, but outstanding writes still prevent a new claim.
+    release_pending: bool,
+}
+
+/// Keeps a piece claimed until every blocking write using this lease has returned.
+pub(crate) struct PieceWrite {
+    notifiers: Arc<DashMap<String, InFlightPiece>>,
+    piece_id: String,
+}
+
+impl Drop for PieceWrite {
+    fn drop(&mut self) {
+        if let Entry::Occupied(mut entry) = self.notifiers.entry(std::mem::take(&mut self.piece_id))
+        {
+            let piece = entry.get_mut();
+            piece.writes -= 1;
+            if piece.writes == 0 && piece.release_pending {
+                entry.remove().notifier.notify_waiters();
+            }
+        }
+    }
 }
 
 /// Claim is the result of claiming the download of a piece.
@@ -53,9 +80,9 @@ impl PieceNotifier {
     /// twice concurrently.
     pub(crate) fn claim(&self, piece_id: &str) -> Claim {
         match self.notifiers.entry(piece_id.to_string()) {
-            Entry::Occupied(entry) => Claim::InFlight(entry.get().clone()),
+            Entry::Occupied(entry) => Claim::InFlight(entry.get().notifier.clone()),
             Entry::Vacant(entry) => {
-                entry.insert(Arc::new(Notify::new()));
+                entry.insert(InFlightPiece::default());
                 Claim::Owner
             }
         }
@@ -66,14 +93,35 @@ impl PieceNotifier {
     pub(crate) fn get(&self, piece_id: &str) -> Option<Arc<Notify>> {
         self.notifiers
             .get(piece_id)
-            .map(|notifier| notifier.value().clone())
+            .map(|piece| piece.notifier.clone())
+    }
+
+    pub(crate) fn hold_write(&self, piece_id: &str) -> Option<Arc<PieceWrite>> {
+        let mut piece = self.notifiers.get_mut(piece_id)?;
+        piece.writes += 1;
+        Some(Arc::new(PieceWrite {
+            notifiers: self.notifiers.clone(),
+            piece_id: piece_id.to_owned(),
+        }))
     }
 
     /// Removes the notifier of the piece and wakes all its waiters when the piece
-    /// download completes.
+    /// download completes and its writes have stopped.
     pub(crate) fn remove_and_notify(&self, piece_id: &str) {
-        if let Some((_, notifier)) = self.notifiers.remove(piece_id) {
-            notifier.notify_waiters();
+        if let Entry::Occupied(mut entry) = self.notifiers.entry(piece_id.to_owned()) {
+            if entry.get().writes == 0 {
+                entry.remove().notifier.notify_waiters();
+            } else {
+                entry.get_mut().release_pending = true;
+            }
+        }
+    }
+
+    /// Runs stale metadata cleanup only while a new claim is excluded.
+    pub(crate) fn if_unclaimed<T>(&self, piece_id: &str, cleanup: impl FnOnce() -> T) -> Option<T> {
+        match self.notifiers.entry(piece_id.to_owned()) {
+            Entry::Occupied(_) => None,
+            Entry::Vacant(_entry) => Some(cleanup()),
         }
     }
 }

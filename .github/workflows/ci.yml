@@ -34,10 +34,14 @@ jobs:
         with:
           components: llvm-tools-preview
 
-      - name: Run cargo check
-        run: |
-          cargo check --all --all-targets
-          cargo check --all --all-targets --all-features
+      - name: Check default features
+        run: cargo check --all --all-targets
+
+      - name: Install libfabric
+        run: sudo apt-get update && sudo apt-get install -y libfabric-dev pkg-config
+
+      - name: Check all features
+        run: cargo check --all --all-targets --all-features
 
   test:
     name: Run tests
@@ -87,3 +91,32 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: lcov.info
           verbose: true
+
+  rdma:
+    name: RDMA sessions, export lifecycle and Read
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.88.0
+          components: clippy
+
+      - name: Test feature-disabled behavior
+        run: cargo test --locked -p dragonfly-client-rdma --all-targets
+
+      - name: Install libfabric
+        run: sudo apt-get update && sudo apt-get install -y libfabric-dev pkg-config
+
+      - name: Test libfabric discovery, resources and RMA Read without RDMA hardware
+        run: cargo test --locked -p dragonfly-client-rdma --all-features --all-targets
+
+      - name: Lint Linux FFI
+        run: cargo clippy --locked -p dragonfly-client-rdma --all-targets --all-features -- -D warnings

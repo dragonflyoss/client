@@ -30,7 +30,7 @@ use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::fs;
@@ -552,9 +552,7 @@ pub struct Download {
     /// The download server configuration for dfdaemon.
     pub server: DownloadServer,
 
-    /// The protocol that peers use to download piece (e.g., "tcp", "quic").
-    /// When dfdaemon acts as a parent, it announces this protocol so downstream
-    /// peers fetch pieces using it.
+    /// The peer download protocol when RDMA is off ("tcp" or "quic").
     #[serde(default = "default_download_protocol")]
     pub protocol: String,
 
@@ -1070,12 +1068,77 @@ pub enum WritebackMode {
     Off,
 }
 
+/// Selects RDMA for peer downloads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RdmaMode {
+    #[default]
+    Off,
+    Prefer,
+    Require,
+}
+
+/// Configures the libfabric verbs transport on a trusted peer network.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Rdma {
+    /// Controls RDMA selection and TCP fallback for peer downloads.
+    pub mode: RdmaMode,
+
+    /// The local RDMA address advertised to peer clients after binding.
+    pub listen_addr: Option<SocketAddr>,
+
+    /// Optional libfabric domain for the local RDMA interface.
+    pub domain: Option<String>,
+
+    /// RDMA request budget, including worker queue time and release confirmation.
+    #[serde(with = "humantime_serde")]
+    pub timeout: Duration,
+
+    /// Maximum live sessions in each transfer direction.
+    pub max_sessions: u16,
+
+    /// Registered and reserved memory budget in each transfer direction.
+    #[serde(with = "bytesize_serde")]
+    pub max_registered_bytes: ByteSize,
+
+    /// Optional client-wide limit on simultaneous RDMA pieces. Zero disables it.
+    pub max_in_flight_pieces: u16,
+
+    /// Optional limit on payload bytes in active RDMA transfers. Zero disables it.
+    #[serde(with = "bytesize_serde")]
+    pub max_in_flight_bytes: ByteSize,
+
+    /// Maximum payload per native Read. Zero uses a single Read per logical piece.
+    #[serde(with = "bytesize_serde")]
+    pub max_read_bytes: ByteSize,
+}
+
+impl Default for Rdma {
+    fn default() -> Self {
+        Self {
+            mode: RdmaMode::Off,
+            listen_addr: None,
+            domain: None,
+            timeout: Duration::from_secs(5),
+            max_sessions: 32,
+            max_registered_bytes: ByteSize::mib(256),
+            max_in_flight_pieces: 0,
+            max_in_flight_bytes: ByteSize::b(0),
+            max_read_bytes: ByteSize::b(0),
+        }
+    }
+}
+
 /// The storage configuration for dfdaemon.
 #[derive(Debug, Clone, Validate, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Storage {
     /// The storage server configuration for dfdaemon.
     pub server: StorageServer,
+
+    /// The RDMA transport configuration for peer piece transfers.
+    pub rdma: Rdma,
 
     /// The writeback mode for written piece ranges, default is async.
     #[serde(default)]
@@ -1152,6 +1215,7 @@ impl Default for Storage {
     fn default() -> Self {
         Storage {
             server: StorageServer::default(),
+            rdma: Rdma::default(),
             writeback_mode: WritebackMode::default(),
             dir: crate::default_storage_dir(),
             keep: default_storage_keep(),
@@ -2572,6 +2636,28 @@ mod tests {
             let storage: Storage = serde_json::from_str(json).unwrap();
             expect(&storage);
         }
+    }
+
+    #[test]
+    fn rdma_deserializes_resource_limits_and_keeps_opt_in_defaults() {
+        let config: Rdma = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.mode, RdmaMode::Off);
+        assert_eq!(config.max_sessions, 32);
+        assert_eq!(config.max_registered_bytes, ByteSize::mib(256));
+        assert_eq!(config.max_in_flight_pieces, 0);
+        assert_eq!(config.max_in_flight_bytes, ByteSize::b(0));
+        assert_eq!(config.max_read_bytes, ByteSize::b(0));
+
+        let config: Rdma = serde_json::from_str(
+            r#"{"mode":"require","maxSessions":24,"maxRegisteredBytes":"768MiB","maxInFlightPieces":2,"maxInFlightBytes":"8MiB","maxReadBytes":"4MiB"}"#,
+        )
+        .unwrap();
+        assert_eq!(config.mode, RdmaMode::Require);
+        assert_eq!(config.max_sessions, 24);
+        assert_eq!(config.max_registered_bytes, ByteSize::mib(768));
+        assert_eq!(config.max_in_flight_pieces, 2);
+        assert_eq!(config.max_in_flight_bytes, ByteSize::mib(8));
+        assert_eq!(config.max_read_bytes, ByteSize::mib(4));
     }
 
     #[test]

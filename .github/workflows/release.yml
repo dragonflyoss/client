@@ -83,6 +83,20 @@ jobs:
         run: |
           cargo build --release --bins --workspace --exclude hdfs --target ${{ matrix.target }}
 
+      - name: Verify standard binaries do not link libfabric
+        shell: bash
+        env:
+          RELEASE_TARGET: ${{ matrix.target }}
+        run: |
+          for name in dfget dfdaemon dfcache dfstore dfctl dfinit; do
+            binary="target/$RELEASE_TARGET/release/$name"
+            dynamic_section=$(readelf -d "$binary")
+            if grep -Fq '[libfabric.so' <<< "$dynamic_section"; then
+              echo "Unexpected libfabric dependency in $binary" >&2
+              exit 1
+            fi
+          done
+
       - name: Build archive client(DEB)
         shell: bash
         run: |
