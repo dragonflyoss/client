@@ -20,6 +20,7 @@ use dragonfly_api::common::v2::{Image, Range};
 use dragonfly_client_config::dfdaemon::Config;
 use dragonfly_client_core::{Error, Result};
 use dragonfly_client_util::digest::{Algorithm, Digest};
+use dragonfly_client_util::fs::fd::WritePriority;
 use futures::Stream;
 use page_cache::PageCache;
 use piece_notifier::{Claim, PieceNotifier};
@@ -959,7 +960,18 @@ impl Storage {
     {
         let response = self
             .content
-            .write_piece_from_stream(task_id, offset, length, is_prefetch, stream)
+            .write_piece_range(
+                &self.content.get_task_path(task_id),
+                offset,
+                length,
+                stream,
+                if is_prefetch {
+                    WritePriority::Low
+                } else {
+                    WritePriority::High
+                },
+                self.piece_notifier.hold_write(piece_id),
+            )
             .await?;
 
         let digest = Digest::new(Algorithm::Crc32, response.hash);
@@ -1028,7 +1040,18 @@ impl Storage {
     {
         let response = self
             .content
-            .write_piece_from_stream(task_id, offset, length, is_prefetch, stream)
+            .write_piece_range(
+                &self.content.get_task_path(task_id),
+                offset,
+                length,
+                stream,
+                if is_prefetch {
+                    WritePriority::Low
+                } else {
+                    WritePriority::High
+                },
+                self.piece_notifier.hold_write(piece_id),
+            )
             .await?;
 
         let length = response.length;
@@ -1206,7 +1229,14 @@ impl Storage {
     {
         let response = self
             .content
-            .write_persistent_piece_from_stream(task_id, offset, length, stream)
+            .write_piece_range(
+                &self.content.get_persistent_task_path(task_id),
+                offset,
+                length,
+                stream,
+                WritePriority::default(),
+                self.piece_notifier.hold_write(piece_id),
+            )
             .await?;
 
         let length = response.length;
@@ -1292,7 +1322,14 @@ impl Storage {
     {
         let response = self
             .content
-            .write_persistent_piece_from_stream(task_id, offset, length, stream)
+            .write_piece_range(
+                &self.content.get_persistent_task_path(task_id),
+                offset,
+                length,
+                stream,
+                WritePriority::default(),
+                self.piece_notifier.hold_write(piece_id),
+            )
             .await?;
 
         let digest = Digest::new(Algorithm::Crc32, response.hash);
@@ -1446,7 +1483,14 @@ impl Storage {
     {
         let response = self
             .content
-            .write_persistent_cache_piece_from_stream(task_id, offset, length, stream)
+            .write_piece_range(
+                &self.content.get_persistent_cache_task_path(task_id),
+                offset,
+                length,
+                stream,
+                WritePriority::default(),
+                self.piece_notifier.hold_write(piece_id),
+            )
             .await?;
 
         let length = response.length;
@@ -1589,8 +1633,7 @@ impl Storage {
                         _ = notified => {}
                         _ = sleep(DEFAULT_WAIT_FOR_PIECE_FINISHED_FALLBACK_INTERVAL) => {}
                         _ = &mut wait_timeout => {
-                            self.metadata.wait_for_piece_finished_failed(piece_id).unwrap_or_else(|err| error!("delete piece metadata failed: {}", err));
-                            self.piece_notifier.remove_and_notify(piece_id);
+                            // A waiter timeout does not end the owner's download or its writes.
                             return Err(Error::WaitForPieceFinishedTimeout(piece_id.to_string()));
                         }
                     }
@@ -1618,14 +1661,13 @@ impl Storage {
                         return Ok(piece);
                     }
 
-                    if self.piece_notifier.get(piece_id).is_some() {
-                        continue;
+                    if let Some(result) = self.piece_notifier.if_unclaimed(piece_id, || {
+                        self.metadata.wait_for_piece_finished_failed(piece_id)
+                    }) {
+                        result
+                            .unwrap_or_else(|err| error!("delete piece metadata failed: {}", err));
+                        return Err(Error::PieceNotFound(piece_id.to_string()));
                     }
-
-                    self.metadata
-                        .wait_for_piece_finished_failed(piece_id)
-                        .unwrap_or_else(|err| error!("delete piece metadata failed: {}", err));
-                    return Err(Error::PieceNotFound(piece_id.to_string()));
                 }
             }
         }
@@ -1670,8 +1712,7 @@ impl Storage {
                         _ = notified => {}
                         _ = sleep(DEFAULT_WAIT_FOR_PIECE_FINISHED_FALLBACK_INTERVAL) => {}
                         _ = &mut wait_timeout => {
-                            self.metadata.wait_for_piece_finished_failed(piece_id).unwrap_or_else(|err| error!("delete piece metadata failed: {}", err));
-                            self.piece_notifier.remove_and_notify(piece_id);
+                            // A waiter timeout does not end the owner's download or its writes.
                             return Err(Error::WaitForPieceFinishedTimeout(piece_id.to_string()));
                         }
                     }
@@ -1699,14 +1740,13 @@ impl Storage {
                         return Ok(piece);
                     }
 
-                    if self.piece_notifier.get(piece_id).is_some() {
-                        continue;
+                    if let Some(result) = self.piece_notifier.if_unclaimed(piece_id, || {
+                        self.metadata.wait_for_piece_finished_failed(piece_id)
+                    }) {
+                        result
+                            .unwrap_or_else(|err| error!("delete piece metadata failed: {}", err));
+                        return Err(Error::PieceNotFound(piece_id.to_string()));
                     }
-
-                    self.metadata
-                        .wait_for_piece_finished_failed(piece_id)
-                        .unwrap_or_else(|err| error!("delete piece metadata failed: {}", err));
-                    return Err(Error::PieceNotFound(piece_id.to_string()));
                 }
             }
         }
@@ -1751,8 +1791,7 @@ impl Storage {
                         _ = notified => {}
                         _ = sleep(DEFAULT_WAIT_FOR_PIECE_FINISHED_FALLBACK_INTERVAL) => {}
                         _ = &mut wait_timeout => {
-                            self.metadata.wait_for_piece_finished_failed(piece_id).unwrap_or_else(|err| error!("delete piece metadata failed: {}", err));
-                            self.piece_notifier.remove_and_notify(piece_id);
+                            // A waiter timeout does not end the owner's download or its writes.
                             return Err(Error::WaitForPieceFinishedTimeout(piece_id.to_string()));
                         }
                     }
@@ -1780,14 +1819,13 @@ impl Storage {
                         return Ok(piece);
                     }
 
-                    if self.piece_notifier.get(piece_id).is_some() {
-                        continue;
+                    if let Some(result) = self.piece_notifier.if_unclaimed(piece_id, || {
+                        self.metadata.wait_for_piece_finished_failed(piece_id)
+                    }) {
+                        result
+                            .unwrap_or_else(|err| error!("delete piece metadata failed: {}", err));
+                        return Err(Error::PieceNotFound(piece_id.to_string()));
                     }
-
-                    self.metadata
-                        .wait_for_piece_finished_failed(piece_id)
-                        .unwrap_or_else(|err| error!("delete piece metadata failed: {}", err));
-                    return Err(Error::PieceNotFound(piece_id.to_string()));
                 }
             }
         }
