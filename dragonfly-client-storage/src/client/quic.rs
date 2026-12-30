@@ -152,7 +152,7 @@ impl QUICClient {
         Span::current().record("parent_addr", self.addr.as_str());
 
         time::timeout(
-            self.config.download.piece_timeout,
+            self.config.download.effective_parent_connect_timeout(),
             self.handle_download_piece(number, task_id),
         )
         .await
@@ -209,7 +209,7 @@ impl QUICClient {
         task_id: &str,
     ) -> ClientResult<(super::PieceContentStream, u64, String)> {
         time::timeout(
-            self.config.download.piece_timeout,
+            self.config.download.effective_parent_connect_timeout(),
             self.handle_download_persistent_piece(number, task_id),
         )
         .await
@@ -265,7 +265,7 @@ impl QUICClient {
         task_id: &str,
     ) -> ClientResult<(super::PieceContentStream, u64, String)> {
         time::timeout(
-            self.config.download.piece_timeout,
+            self.config.download.effective_parent_connect_timeout(),
             self.handle_download_persistent_cache_piece(number, task_id),
         )
         .await

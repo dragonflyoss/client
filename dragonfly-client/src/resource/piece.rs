@@ -27,15 +27,16 @@ use dragonfly_client_metric::{
     collect_backend_request_started_metrics, collect_download_piece_duration_metrics,
     collect_download_piece_traffic_metrics,
 };
-use dragonfly_client_storage::{io::RangeReader, metadata, Storage};
+use dragonfly_client_storage::{client::PieceContentStream, io::RangeReader, metadata, Storage};
 use dragonfly_client_util::net::format_socket_addr;
+use futures::StreamExt;
 use leaky_bucket::RateLimiter;
 use reqwest::header::HeaderMap;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt};
 use tokio::sync::Notify;
 use tracing::{debug, error, instrument, warn, Span};
@@ -412,7 +413,7 @@ impl Piece {
 
         // Record the start time.
         let start_time = Instant::now();
-        let (mut stream, offset, digest) = match (
+        let (stream, offset, digest) = match (
             self.config.download.protocol.as_str(),
             parent.download_ip,
             parent.download_tcp_port,
@@ -458,6 +459,11 @@ impl Piece {
                     })?
             }
         };
+
+        // Bound the idle time between chunks while streaming from the parent,
+        // so a stalled parent fails fast instead of blocking until the overall
+        // write timeout.
+        let mut stream = with_stall_timeout(stream, self.config.download.parent_stall_timeout);
 
         // Record the finish of downloading piece.
         match self
@@ -1241,6 +1247,32 @@ impl Piece {
     }
 }
 
+/// Wraps a parent piece stream so that waiting longer than `stall_timeout` for
+/// the next chunk yields an `io::ErrorKind::TimedOut` error instead of hanging
+/// until the overall write timeout. A zero `stall_timeout` disables the check.
+fn with_stall_timeout(stream: PieceContentStream, stall_timeout: Duration) -> PieceContentStream {
+    if stall_timeout.is_zero() {
+        return stream;
+    }
+
+    Box::pin(futures::stream::unfold(
+        stream,
+        move |mut stream| async move {
+            match tokio::time::timeout(stall_timeout, stream.next()).await {
+                Ok(Some(item)) => Some((item, stream)),
+                Ok(None) => None,
+                Err(_) => Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("parent piece stream stalled for {stall_timeout:?}"),
+                    )),
+                    stream,
+                )),
+            }
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1434,5 +1466,43 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[tokio::test]
+    async fn with_stall_timeout_times_out_a_stalled_parent_stream() {
+        let stream: PieceContentStream = Box::pin(
+            futures::stream::once(async { Ok(bytes::Bytes::from_static(b"chunk-0")) })
+                .chain(futures::stream::pending()),
+        );
+        let mut guarded = with_stall_timeout(stream, Duration::from_millis(100));
+
+        let first = guarded.next().await.unwrap().unwrap();
+        assert_eq!(first.as_ref(), b"chunk-0");
+
+        let started_at = Instant::now();
+        let err = guarded.next().await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started_at.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn with_stall_timeout_passes_through_and_can_be_disabled() {
+        let stream: PieceContentStream = Box::pin(futures::stream::iter([
+            Ok(bytes::Bytes::from_static(b"a")),
+            Ok(bytes::Bytes::from_static(b"b")),
+        ]));
+        let mut guarded = with_stall_timeout(stream, Duration::from_secs(5));
+        assert_eq!(guarded.next().await.unwrap().unwrap().as_ref(), b"a");
+        assert_eq!(guarded.next().await.unwrap().unwrap().as_ref(), b"b");
+        assert!(guarded.next().await.is_none());
+
+        // Zero disables the stall timeout: a pending stream stays pending.
+        let pending: PieceContentStream = Box::pin(futures::stream::pending());
+        let mut unguarded = with_stall_timeout(pending, Duration::ZERO);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), unguarded.next())
+                .await
+                .is_err()
+        );
     }
 }

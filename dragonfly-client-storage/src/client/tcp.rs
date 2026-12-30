@@ -98,7 +98,7 @@ impl TCPClient {
         Span::current().record("parent_addr", self.addr.as_str());
 
         time::timeout(
-            self.config.download.piece_timeout,
+            self.config.download.effective_parent_connect_timeout(),
             self.handle_download_piece(number, task_id),
         )
         .await
@@ -155,7 +155,7 @@ impl TCPClient {
         task_id: &str,
     ) -> ClientResult<(super::PieceContentStream, u64, String)> {
         time::timeout(
-            self.config.download.piece_timeout,
+            self.config.download.effective_parent_connect_timeout(),
             self.handle_download_persistent_piece(number, task_id),
         )
         .await
@@ -211,7 +211,7 @@ impl TCPClient {
         task_id: &str,
     ) -> ClientResult<(super::PieceContentStream, u64, String)> {
         time::timeout(
-            self.config.download.piece_timeout,
+            self.config.download.effective_parent_connect_timeout(),
             self.handle_download_persistent_cache_piece(number, task_id),
         )
         .await
@@ -758,5 +758,37 @@ mod tests {
                 expected_remaining
             );
         }
+    }
+
+    #[tokio::test]
+    async fn download_piece_honors_parent_connect_timeout() {
+        // A parent that accepts the TCP connection but never sends a response header.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let mut streams = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                streams.push(stream);
+            }
+        });
+
+        // parent_connect_timeout bounds the wait instead of the 360s piece_timeout.
+        let mut config = Config::default();
+        config.download.parent_connect_timeout = Duration::from_millis(200);
+        let client = TCPClient::new(Arc::new(config), addr.clone());
+        let started_at = std::time::Instant::now();
+        assert!(client.download_piece(0, &"0".repeat(64)).await.is_err());
+        assert!(started_at.elapsed() < Duration::from_secs(5));
+
+        // A zero parent_connect_timeout falls back to piece_timeout.
+        let mut config = Config::default();
+        config.download.parent_connect_timeout = Duration::ZERO;
+        config.download.piece_timeout = Duration::from_millis(200);
+        let client = TCPClient::new(Arc::new(config), addr);
+        let started_at = std::time::Instant::now();
+        assert!(client.download_piece(0, &"0".repeat(64)).await.is_err());
+        assert!(started_at.elapsed() < Duration::from_secs(5));
+
+        server.abort();
     }
 }

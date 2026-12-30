@@ -573,6 +573,27 @@ pub struct Download {
     #[serde(default = "default_download_piece_timeout", with = "humantime_serde")]
     pub piece_timeout: Duration,
 
+    /// The timeout for connecting to a parent peer and receiving the piece
+    /// response header when downloading a piece from a parent. Parents are
+    /// expected to be nearby and respond quickly, so this is much shorter than
+    /// `pieceTimeout` to allow fast failover to another parent. Set to 0 to
+    /// fall back to `pieceTimeout`.
+    #[serde(
+        default = "default_download_parent_connect_timeout",
+        with = "humantime_serde"
+    )]
+    pub parent_connect_timeout: Duration,
+
+    /// The maximum idle time waiting for the next chunk while streaming a
+    /// piece from a parent peer. A stalled parent fails the piece download so
+    /// the peer can fail over instead of blocking until `storage.writePieceTimeout`.
+    /// Set to 0 to disable.
+    #[serde(
+        default = "default_download_parent_stall_timeout",
+        with = "humantime_serde"
+    )]
+    pub parent_stall_timeout: Duration,
+
     /// The timeout for collecting one piece from the parent in the
     /// stream.
     #[serde(
@@ -601,11 +622,36 @@ impl Default for Download {
             bandwidth_limit: default_download_bandwidth_limit(),
             back_to_source_bandwidth_limit: default_back_to_source_bandwidth_limit(),
             piece_timeout: default_download_piece_timeout(),
+            parent_connect_timeout: default_download_parent_connect_timeout(),
+            parent_stall_timeout: default_download_parent_stall_timeout(),
             collected_piece_timeout: default_collected_download_piece_timeout(),
             concurrent_piece_count: default_download_concurrent_piece_count(),
             back_to_source_concurrent_piece_count: default_back_to_source_concurrent_piece_count(),
         }
     }
+}
+
+impl Download {
+    /// Returns the timeout for connecting to a parent peer and receiving the
+    /// piece response header, falling back to `piece_timeout` when
+    /// `parent_connect_timeout` is zero.
+    pub fn effective_parent_connect_timeout(&self) -> Duration {
+        if self.parent_connect_timeout.is_zero() {
+            self.piece_timeout
+        } else {
+            self.parent_connect_timeout
+        }
+    }
+}
+
+#[inline]
+fn default_download_parent_connect_timeout() -> Duration {
+    Duration::from_secs(5)
+}
+
+#[inline]
+fn default_download_parent_stall_timeout() -> Duration {
+    Duration::from_secs(15)
 }
 
 /// The upload server configuration for dfdaemon.
@@ -2114,6 +2160,8 @@ mod tests {
                     "bandwidthLimit": "50GB",
                     "backToSourceBandwidthLimit": "20GB",
                     "pieceTimeout": "30s",
+                    "parentConnectTimeout": "3s",
+                    "parentStallTimeout": "10s",
                     "collectedPieceTimeout": "40s",
                     "concurrentPieceCount": 10,
                     "backToSourceConcurrentPieceCount": 4
@@ -2129,11 +2177,24 @@ mod tests {
                     assert_eq!(download.bandwidth_limit, ByteSize::gb(50));
                     assert_eq!(download.back_to_source_bandwidth_limit, ByteSize::gb(20));
                     assert_eq!(download.piece_timeout, Duration::from_secs(30));
+                    assert_eq!(download.parent_connect_timeout, Duration::from_secs(3));
+                    assert_eq!(download.parent_stall_timeout, Duration::from_secs(10));
+                    assert_eq!(
+                        download.effective_parent_connect_timeout(),
+                        Duration::from_secs(3)
+                    );
                     assert_eq!(download.collected_piece_timeout, Duration::from_secs(40));
                     assert_eq!(download.concurrent_piece_count, 10);
                     assert_eq!(download.back_to_source_concurrent_piece_count, 4);
                 },
             ),
+            (r#"{"parentConnectTimeout": "0s"}"#, |download| {
+                assert_eq!(download.parent_connect_timeout, Duration::ZERO);
+                assert_eq!(
+                    download.effective_parent_connect_timeout(),
+                    Duration::from_secs(360)
+                );
+            }),
             ("{}", |download| {
                 assert_eq!(
                     download.server.socket_path,
@@ -2145,6 +2206,8 @@ mod tests {
                 assert_eq!(download.bandwidth_limit, ByteSize::gb(50));
                 assert_eq!(download.back_to_source_bandwidth_limit, ByteSize::gb(50));
                 assert_eq!(download.piece_timeout, Duration::from_secs(360));
+                assert_eq!(download.parent_connect_timeout, Duration::from_secs(5));
+                assert_eq!(download.parent_stall_timeout, Duration::from_secs(15));
                 assert_eq!(download.collected_piece_timeout, Duration::from_secs(360));
                 assert_eq!(download.concurrent_piece_count, 8);
                 assert_eq!(download.back_to_source_concurrent_piece_count, 8);

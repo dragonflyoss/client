@@ -1420,37 +1420,39 @@ impl Task {
                                 err
                             );
 
+                            // Report every parent failure right away, even when other
+                            // candidate parents remain, so the scheduler learns about
+                            // an unhealthy parent immediately instead of handing it out
+                            // to other peers.
+                            in_stream_tx
+                                .send_timeout(
+                                    AnnouncePeerRequest {
+                                        host_id: host_id.to_string(),
+                                        task_id: task_id.to_string(),
+                                        peer_id: peer_id.to_string(),
+                                        request: Some(
+                                            announce_peer_request::Request::DownloadPieceFailedRequest(
+                                                DownloadPieceFailedRequest {
+                                                    piece_number: Some(number),
+                                                    parent_id: parent.id.clone(),
+                                                    temporary: true,
+                                                },
+                                            ),
+                                        ),
+                                    },
+                                    REQUEST_TIMEOUT,
+                                )
+                                .await
+                                .unwrap_or_else(|err| {
+                                    error!(
+                                        "send DownloadPieceFailedRequest for piece {} failed: {:?}",
+                                        piece_id, err
+                                    )
+                                });
+
                             collected_parents
                                 .retain(|collected_parent| collected_parent.id != parent.id);
                             if collected_parents.is_empty() {
-                                // Report the failed piece right away, so the scheduler learns it while
-                                // the other pieces are still downloading.
-                                in_stream_tx
-                                    .send_timeout(
-                                        AnnouncePeerRequest {
-                                            host_id: host_id.to_string(),
-                                            task_id: task_id.to_string(),
-                                            peer_id: peer_id.to_string(),
-                                            request: Some(
-                                                announce_peer_request::Request::DownloadPieceFailedRequest(
-                                                    DownloadPieceFailedRequest {
-                                                        piece_number: Some(number),
-                                                        parent_id: parent.id.clone(),
-                                                        temporary: true,
-                                                    },
-                                                ),
-                                            ),
-                                        },
-                                        REQUEST_TIMEOUT,
-                                    )
-                                    .await
-                                    .unwrap_or_else(|err| {
-                                        error!(
-                                            "send DownloadPieceFailedRequest for piece {} failed: {:?}",
-                                            piece_id, err
-                                        )
-                                    });
-
                                 return Err(Error::DownloadFromParentFailed(
                                     DownloadFromParentFailed {
                                         piece_number: number,
