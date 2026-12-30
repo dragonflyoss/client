@@ -20,6 +20,7 @@ use dragonfly_client_config::dfdaemon::Config;
 use dragonfly_client_core::Result;
 use dragonfly_client_storage::{metadata, Storage};
 use dragonfly_client_util::shutdown;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -234,14 +235,22 @@ impl GC {
 
         let min_task_age = self.config.gc.policy.min_task_age;
         let now = chrono::Utc::now().naive_utc();
+        let mut evicted_task_ids = HashSet::new();
         let mut evicted_space = self
-            .evict_task_space_pass(&tasks, need_evict_space, min_task_age, now)
+            .evict_task_space_pass(
+                &tasks,
+                need_evict_space,
+                min_task_age,
+                now,
+                &mut evicted_task_ids,
+            )
             .await?;
 
         // If respecting min_task_age did not free enough space (e.g. a small
         // disk filled up by a burst of recent tasks), fall back to evicting the
         // least recently active recent tasks so the disk does not fill up.
-        // Tasks with in-flight downloads or uploads are still skipped.
+        // Tasks already evicted by the first pass and tasks with in-flight
+        // downloads or uploads are still skipped.
         if evicted_space < need_evict_space && !min_task_age.is_zero() {
             warn!(
                 "evicted {} bytes < needed {} bytes with min task age {:?}, falling back to recent tasks",
@@ -253,6 +262,7 @@ impl GC {
                     need_evict_space - evicted_space,
                     Duration::ZERO,
                     now,
+                    &mut evicted_task_ids,
                 )
                 .await?;
         }
@@ -262,20 +272,27 @@ impl GC {
     }
 
     /// Runs a single LRU eviction pass over `tasks` (sorted by last activity
-    /// ascending), skipping active tasks and tasks active within `min_task_age`,
-    /// and returns the number of bytes evicted.
+    /// ascending), skipping active tasks, tasks already in `evicted_task_ids`,
+    /// and tasks active within `min_task_age`. Newly evicted task IDs are
+    /// recorded in `evicted_task_ids` and the evicted bytes are returned.
     async fn evict_task_space_pass(
         &self,
         tasks: &[metadata::Task],
         need_evict_space: u64,
         min_task_age: Duration,
         now: chrono::NaiveDateTime,
+        evicted_task_ids: &mut HashSet<String>,
     ) -> Result<u64> {
         let mut evicted_space = 0;
         for task in tasks {
             // Evict enough space.
             if evicted_space >= need_evict_space {
                 break;
+            }
+
+            // Skip tasks already evicted by an earlier pass over this snapshot.
+            if evicted_task_ids.contains(&task.id) {
+                continue;
             }
 
             // If the task has downloaded finished, task has the content length, evicted space is the
@@ -315,6 +332,7 @@ impl GC {
 
             // Evict the task.
             self.storage.delete_task(&task.id).await;
+            evicted_task_ids.insert(task.id.clone());
 
             // Update the evicted space.
             evicted_space += task_space;
@@ -805,5 +823,21 @@ mod tests {
         assert!(storage.is_task_exists("newer").unwrap());
         assert!(storage.is_task_exists("downloading").unwrap());
         drop(guard);
+    }
+
+    #[tokio::test]
+    async fn evict_task_space_fallback_does_not_double_count_first_pass_victims() {
+        let (gc, storage, _temp_dir) =
+            setup_gc(Duration::from_millis(500), Duration::from_secs(3600)).await;
+        create_finished_task(&storage, "old", 1024).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        create_finished_task(&storage, "recent", 1024).await;
+
+        // Pass 1 evicts "old" (1024 < 1536 needed). The fallback pass needs 512
+        // more bytes and must not re-count "old" (which would satisfy 512 and
+        // stop early); it must actually evict "recent".
+        gc.evict_task_space(1536).await.unwrap();
+        assert!(!storage.is_task_exists("old").unwrap());
+        assert!(!storage.is_task_exists("recent").unwrap());
     }
 }

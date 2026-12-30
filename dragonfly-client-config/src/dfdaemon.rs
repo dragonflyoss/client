@@ -1228,9 +1228,12 @@ pub struct Policy {
 
     /// The minimum age since the last download or upload activity for a task
     /// to be evicted by disk usage. Tasks active within this window are skipped
-    /// so that just-finished or actively served tasks are not deleted while
-    /// still being read (for example when other consumers fill up a shared disk).
-    /// Set to 0 to disable the protection.
+    /// in the first eviction pass so that just-finished or recently served
+    /// tasks are preferred to be kept (for example when other consumers fill up
+    /// a shared disk). This protection is best-effort: if skipping recent tasks
+    /// cannot free enough space, a fallback pass evicts the least recently
+    /// active recent tasks as well, while tasks with in-flight downloads or
+    /// uploads are always skipped. Set to 0 to disable the first-pass protection.
     #[serde(default = "default_gc_policy_min_task_age", with = "humantime_serde")]
     pub min_task_age: Duration,
 
