@@ -26,6 +26,9 @@ Use the libfabric domain name, which may differ from the interface name. A
 probe result identifies a local candidate. Session setup checks compatibility
 again. Set `PKG_CONFIG_PATH` for a custom libfabric installation.
 
+Storage implements the [v2 piece transfer protocol](PROTOCOL.md) on top of
+these sessions.
+
 ## Two-host diagnostic
 
 Use two Linux hosts with working verbs interfaces, or Linux guests with RXE

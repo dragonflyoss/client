@@ -15,6 +15,7 @@
  */
 
 pub mod quic;
+pub mod rdma;
 pub mod tcp;
 
 use std::time::Duration;
