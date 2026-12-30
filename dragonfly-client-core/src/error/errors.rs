@@ -171,6 +171,21 @@ pub struct BackendError {
     pub header: Option<reqwest::header::HeaderMap>,
 }
 
+impl BackendError {
+    /// Returns whether the backend rejected the request with a deterministic 4xx
+    /// client error (e.g. 401 Unauthorized from an expired Bearer token, 403
+    /// Forbidden, 404 Not Found) that will not succeed by retrying the same
+    /// request with the same headers. Request timeout (408) and rate limiting
+    /// (429) are treated as retryable.
+    pub fn is_permanent_client_error(&self) -> bool {
+        self.status_code.is_some_and(|status_code| {
+            status_code.is_client_error()
+                && status_code != reqwest::StatusCode::REQUEST_TIMEOUT
+                && status_code != reqwest::StatusCode::TOO_MANY_REQUESTS
+        })
+    }
+}
+
 /// The error when the download from parent is failed.
 #[derive(Debug, thiserror::Error)]
 #[error("download piece {piece_number} from parent {parent_id} failed")]
@@ -185,6 +200,31 @@ pub struct DownloadFromParentFailed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backend_error_permanent_client_error_classification() {
+        let test_cases = vec![
+            (Some(reqwest::StatusCode::BAD_REQUEST), true),
+            (Some(reqwest::StatusCode::UNAUTHORIZED), true),
+            (Some(reqwest::StatusCode::FORBIDDEN), true),
+            (Some(reqwest::StatusCode::NOT_FOUND), true),
+            (Some(reqwest::StatusCode::GONE), true),
+            (Some(reqwest::StatusCode::REQUEST_TIMEOUT), false),
+            (Some(reqwest::StatusCode::TOO_MANY_REQUESTS), false),
+            (Some(reqwest::StatusCode::INTERNAL_SERVER_ERROR), false),
+            (Some(reqwest::StatusCode::SERVICE_UNAVAILABLE), false),
+            (None, false),
+        ];
+
+        for (status_code, expected) in test_cases {
+            let err = BackendError {
+                message: "test".to_string(),
+                status_code,
+                header: None,
+            };
+            assert_eq!(err.is_permanent_client_error(), expected, "{status_code:?}");
+        }
+    }
 
     #[test]
     fn as_str_names_each_error_type() {

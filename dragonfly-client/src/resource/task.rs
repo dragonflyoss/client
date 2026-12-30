@@ -624,6 +624,19 @@ impl Task {
             Err(err) => {
                 error!("download with scheduler error: {:?}", err);
 
+                // Fail fast on deterministic 4xx backend errors (e.g. an expired
+                // registry Bearer token): retrying from source with the same
+                // headers cannot succeed and would re-request pieces from scratch.
+                // Returning the error lets the caller re-authenticate and resume
+                // from the pieces already persisted in local storage.
+                if err.is_permanent_backend_error() {
+                    error!(
+                        "permanent backend error, skip downloading from source with the same request: {:?}",
+                        err
+                    );
+                    return Err(err);
+                }
+
                 // If disable back-to-source is true, return an error directly.
                 if request.disable_back_to_source {
                     error!(
@@ -1082,6 +1095,14 @@ impl Task {
 
                             // Wait for the latest message to be sent.
                             in_stream_tx.closed().await;
+
+                            // Propagate deterministic 4xx backend errors instead of
+                            // swallowing them, so download() does not fall back to
+                            // source with the same invalid or expired headers.
+                            if err.is_permanent_backend_error() {
+                                return Err(err);
+                            }
+
                             return Ok(finished_pieces);
                         }
                     };
@@ -1690,9 +1711,6 @@ impl Task {
             .try_into()
             .or_err(ErrorType::ParseError)?;
 
-        // Initialize the finished pieces.
-        let mut finished_pieces: Vec<metadata::Piece> = Vec::new();
-
         // Download the piece from the local.
         let mut join_set = JoinSet::new();
         let semaphore = Arc::new(Semaphore::new(
@@ -1701,6 +1719,7 @@ impl Task {
 
         // Initialize the interrupt. If a piece fails, stop dispatching the remaining pieces.
         let interrupt = Arc::new(AtomicBool::new(false));
+        let finished_pieces = Arc::new(Mutex::new(Vec::new()));
         for interested_piece in interested_pieces {
             async fn download_from_source(
                 task_id: String,
@@ -1716,6 +1735,8 @@ impl Task {
                 piece_manager: Arc<piece::Piece>,
                 download_progress_tx: Sender<Result<DownloadTaskResponse, Status>>,
                 in_stream_tx: Sender<AnnouncePeerRequest>,
+                finished_pieces: Arc<Mutex<Vec<metadata::Piece>>>,
+                interrupt: Arc<AtomicBool>,
                 object_storage: Option<ObjectStorage>,
                 hdfs: Option<Hdfs>,
                 hugging_face: Option<HuggingFace>,
@@ -1742,7 +1763,11 @@ impl Task {
                         model_scope,
                         open_csg,
                     )
-                    .await?;
+                    .await
+                    // Set the interrupt before `permit` is released on return,
+                    // so the dispatch loop cannot acquire the freed permit and
+                    // spawn another piece before observing the failure.
+                    .inspect_err(|_| interrupt.store(true, Ordering::SeqCst))?;
 
                 // Release the permit once the piece is written, so a slow scheduler does not stall
                 // the other pieces. Keep it while the piece content is held in memory.
@@ -1835,6 +1860,11 @@ impl Task {
                         });
                 }
 
+                // Record the finished piece before notifying the scheduler, so
+                // an abort while awaiting the scheduler stream cannot drop a
+                // piece that is already persisted and reported to the caller.
+                finished_pieces.lock().await.push(metadata.clone());
+
                 // Send the download piece finished request.
                 in_stream_tx
                         .send_timeout(
@@ -1868,6 +1898,7 @@ impl Task {
             let piece_manager = self.piece.clone();
             let download_progress_tx = download_progress_tx.clone();
             let in_stream_tx = in_stream_tx.clone();
+            let finished_pieces = finished_pieces.clone();
             let object_storage = request.object_storage.clone();
             let hdfs = request.hdfs.clone();
             let hugging_face = request.hugging_face.clone();
@@ -1896,6 +1927,8 @@ impl Task {
                         piece_manager,
                         download_progress_tx,
                         in_stream_tx,
+                        finished_pieces,
+                        interrupt.clone(),
                         object_storage,
                         hdfs,
                         hugging_face,
@@ -1918,10 +1951,8 @@ impl Task {
             .or_err(ErrorType::AsyncRuntimeError)?
         {
             match message {
-                Ok(metadata) => {
-                    // Store the finished piece.
-                    finished_pieces.push(metadata.clone());
-                }
+                // Finished pieces are already recorded by each task.
+                Ok(_) => {}
                 Err(Error::BackendError(err)) => {
                     join_set.shutdown().await;
 
@@ -1946,10 +1977,16 @@ impl Task {
                                 .await
                                 .unwrap_or_else(|err| error!("send DownloadPieceBackToSourceFailedRequest error: {:?}", err));
 
-                    // If the backend error with source, return the error.
-                    // It will stop the download from the source with scheduler
-                    // and download from the source directly from beginning.
-                    return Err(Error::BackendError(err));
+                    // For deterministic 4xx errors (e.g. expired credentials),
+                    // return the error so the download fails fast instead of
+                    // retrying from source with the same headers. For retryable
+                    // backend errors (5xx, 408, 429), return the finished pieces so
+                    // the fallback downloads only the remaining pieces.
+                    if err.is_permanent_client_error() {
+                        return Err(Error::BackendError(err));
+                    }
+
+                    return Ok(finished_pieces.lock().await.clone());
                 }
                 Err(Error::SendTimeout) => {
                     join_set.shutdown().await;
@@ -1976,7 +2013,7 @@ impl Task {
                     // If the send timeout with scheduler or download progress, return
                     // the finished pieces. It will stop the download from the source with
                     // scheduler and download from the source directly from middle.
-                    return Ok(finished_pieces);
+                    return Ok(finished_pieces.lock().await.clone());
                 }
                 Err(err) => {
                     join_set.shutdown().await;
@@ -2000,14 +2037,16 @@ impl Task {
                                 .await
                                 .unwrap_or_else(|err| error!("send DownloadPieceBackToSourceFailedRequest error: {:?}", err));
 
-                    // If the unknown error, return the error.
-                    // It will stop the download from the source with scheduler
-                    // and download from the source directly from beginning.
-                    return Err(err);
+                    // For other errors (e.g. transient network or timeout errors),
+                    // return the finished pieces. It will stop the download from the
+                    // source with scheduler and download from the source directly
+                    // from middle.
+                    return Ok(finished_pieces.lock().await.clone());
                 }
             }
         }
 
+        let finished_pieces = finished_pieces.lock().await.clone();
         Ok(finished_pieces)
     }
 
@@ -2766,3 +2805,6 @@ mod tests {
         assert!(task.is_none());
     }
 }
+
+#[cfg(test)]
+mod download_tests;
