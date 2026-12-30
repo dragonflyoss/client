@@ -35,6 +35,10 @@ use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 #[derive(Clone, Default)]
 struct BackToSourceScheduler {
     received: Arc<StdMutex<Vec<AnnouncePeerRequest>>>,
+    /// When true, read the AnnouncePeer stream slowly after replying
+    /// NeedBackToSourceResponse, simulating a slow scheduler that backpressures
+    /// DownloadPieceBackToSourceFinishedRequest sends.
+    stall_after_register: bool,
 }
 
 #[tonic::async_trait]
@@ -70,9 +74,15 @@ impl Scheduler for BackToSourceScheduler {
             .await
             .map_err(|err| Status::internal(err.to_string()))?;
 
+        let read_delay = self
+            .stall_after_register
+            .then(|| std::time::Duration::from_millis(50));
         let received = self.received.clone();
         tokio::spawn(async move {
             while let Ok(Some(request)) = in_stream.message().await {
+                if let Some(delay) = read_delay {
+                    tokio::time::sleep(delay).await;
+                }
                 let finished = matches!(
                     request.request,
                     Some(announce_peer_request::Request::DownloadPeerBackToSourceFailedRequest(_))
@@ -497,7 +507,16 @@ async fn start_origin(state: Arc<OriginState>) -> String {
 }
 
 async fn start_scheduler() -> (String, Arc<StdMutex<Vec<AnnouncePeerRequest>>>) {
-    let scheduler = BackToSourceScheduler::default();
+    start_scheduler_with_stall(false).await
+}
+
+async fn start_scheduler_with_stall(
+    stall_after_register: bool,
+) -> (String, Arc<StdMutex<Vec<AnnouncePeerRequest>>>) {
+    let scheduler = BackToSourceScheduler {
+        stall_after_register,
+        ..Default::default()
+    };
     let received = scheduler.received.clone();
     let (health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter
@@ -522,6 +541,14 @@ async fn setup_task(
     scheduler_addr: &str,
     max_retries: u32,
 ) -> (Arc<Task>, Arc<Storage>, tempfile::TempDir) {
+    setup_task_with_concurrency(scheduler_addr, max_retries, 1).await
+}
+
+async fn setup_task_with_concurrency(
+    scheduler_addr: &str,
+    max_retries: u32,
+    back_to_source_concurrent_piece_count: u32,
+) -> (Arc<Task>, Arc<Storage>, tempfile::TempDir) {
     let temp_dir = tempdir().unwrap();
     let log_dir = temp_dir.path().join("log");
     std::fs::create_dir_all(&log_dir).unwrap();
@@ -536,7 +563,7 @@ async fn setup_task(
     let mut config = Config::default();
     config.manager.addr = None;
     config.backend.max_retries = max_retries;
-    config.download.back_to_source_concurrent_piece_count = 1;
+    config.download.back_to_source_concurrent_piece_count = back_to_source_concurrent_piece_count;
     config.download.piece_timeout = Duration::from_secs(10);
     config.scheduler.schedule_timeout = Duration::from_secs(10);
     let config = Arc::new(config);
@@ -751,4 +778,53 @@ async fn download_preserves_finished_pieces_on_retryable_backend_error() {
     assert_eq!(fetched.iter().filter(|&&n| n < 3).count(), 3);
     assert_eq!(fetched.iter().filter(|&&n| n == 3).count(), 2);
     assert_eq!(fetched.len(), (piece_count as usize) + 1);
+}
+
+#[tokio::test]
+async fn download_preserves_concurrently_finished_pieces_on_retryable_backend_error() {
+    let piece_length = 1024u64;
+    let piece_count = 12u32;
+    let content: Vec<u8> = (0..piece_length * piece_count as u64)
+        .map(|i| (i % 241) as u8)
+        .collect();
+    let origin = Arc::new(OriginState {
+        content,
+        piece_length,
+        // Fail the last of 12 concurrent piece requests. The first 11 pieces
+        // finish downloading and report progress, then backpressure on the
+        // stalled scheduler stream (channel capacity 4) before returning their
+        // metadata, so an abort that discards them loses finished pieces.
+        mode: OriginMode::ServiceUnavailableOnce { fail_on: 12 },
+        piece_requests: StdMutex::new(Vec::new()),
+        unauthorized_count: AtomicUsize::new(0),
+    });
+    let url = start_origin(origin.clone()).await;
+    let (scheduler_addr, _scheduler_received) = start_scheduler_with_stall(true).await;
+    let (task_manager, _storage, _temp_dir) =
+        setup_task_with_concurrency(&scheduler_addr, 0, 12).await;
+
+    let task_id = "task-retryable-concurrent";
+    let download = make_download(&url, piece_length, "valid");
+    let task = task_manager
+        .download_started(task_id, download.clone())
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(64);
+    let collector = spawn_progress_collector(rx);
+    task_manager
+        .download(&task, "host-0", "peer-0", download, tx)
+        .await
+        .unwrap();
+    let mut reported = collector.await.unwrap();
+    let reported_count = reported.len();
+    reported.sort_unstable();
+
+    // Every piece is reported exactly once: pieces that already finished
+    // alongside the failing piece must not be dropped and re-reported by the
+    // fallback download.
+    assert_eq!(
+        reported,
+        (0..piece_count).collect::<Vec<_>>(),
+        "expected {piece_count} unique progress events, got {reported_count}: {reported:?}"
+    );
 }

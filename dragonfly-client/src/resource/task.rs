@@ -1711,9 +1711,6 @@ impl Task {
             .try_into()
             .or_err(ErrorType::ParseError)?;
 
-        // Initialize the finished pieces.
-        let mut finished_pieces: Vec<metadata::Piece> = Vec::new();
-
         // Download the piece from the local.
         let mut join_set = JoinSet::new();
         let semaphore = Arc::new(Semaphore::new(
@@ -1722,6 +1719,7 @@ impl Task {
 
         // Initialize the interrupt. If a piece fails, stop dispatching the remaining pieces.
         let interrupt = Arc::new(AtomicBool::new(false));
+        let finished_pieces = Arc::new(Mutex::new(Vec::new()));
         for interested_piece in interested_pieces {
             async fn download_from_source(
                 task_id: String,
@@ -1737,6 +1735,7 @@ impl Task {
                 piece_manager: Arc<piece::Piece>,
                 download_progress_tx: Sender<Result<DownloadTaskResponse, Status>>,
                 in_stream_tx: Sender<AnnouncePeerRequest>,
+                finished_pieces: Arc<Mutex<Vec<metadata::Piece>>>,
                 object_storage: Option<ObjectStorage>,
                 hdfs: Option<Hdfs>,
                 hugging_face: Option<HuggingFace>,
@@ -1856,6 +1855,11 @@ impl Task {
                         });
                 }
 
+                // Record the finished piece before notifying the scheduler, so
+                // an abort while awaiting the scheduler stream cannot drop a
+                // piece that is already persisted and reported to the caller.
+                finished_pieces.lock().await.push(metadata.clone());
+
                 // Send the download piece finished request.
                 in_stream_tx
                         .send_timeout(
@@ -1889,6 +1893,7 @@ impl Task {
             let piece_manager = self.piece.clone();
             let download_progress_tx = download_progress_tx.clone();
             let in_stream_tx = in_stream_tx.clone();
+            let finished_pieces = finished_pieces.clone();
             let object_storage = request.object_storage.clone();
             let hdfs = request.hdfs.clone();
             let hugging_face = request.hugging_face.clone();
@@ -1917,6 +1922,7 @@ impl Task {
                         piece_manager,
                         download_progress_tx,
                         in_stream_tx,
+                        finished_pieces,
                         object_storage,
                         hdfs,
                         hugging_face,
@@ -1939,10 +1945,8 @@ impl Task {
             .or_err(ErrorType::AsyncRuntimeError)?
         {
             match message {
-                Ok(metadata) => {
-                    // Store the finished piece.
-                    finished_pieces.push(metadata.clone());
-                }
+                // Finished pieces are already recorded by each task.
+                Ok(_) => {}
                 Err(Error::BackendError(err)) => {
                     join_set.shutdown().await;
 
@@ -1976,7 +1980,7 @@ impl Task {
                         return Err(Error::BackendError(err));
                     }
 
-                    return Ok(finished_pieces);
+                    return Ok(finished_pieces.lock().await.clone());
                 }
                 Err(Error::SendTimeout) => {
                     join_set.shutdown().await;
@@ -2003,7 +2007,7 @@ impl Task {
                     // If the send timeout with scheduler or download progress, return
                     // the finished pieces. It will stop the download from the source with
                     // scheduler and download from the source directly from middle.
-                    return Ok(finished_pieces);
+                    return Ok(finished_pieces.lock().await.clone());
                 }
                 Err(err) => {
                     join_set.shutdown().await;
@@ -2031,11 +2035,12 @@ impl Task {
                     // return the finished pieces. It will stop the download from the
                     // source with scheduler and download from the source directly
                     // from middle.
-                    return Ok(finished_pieces);
+                    return Ok(finished_pieces.lock().await.clone());
                 }
             }
         }
 
+        let finished_pieces = finished_pieces.lock().await.clone();
         Ok(finished_pieces)
     }
 
