@@ -32,6 +32,7 @@ path = "src/bin/dfctl/main.rs"
 
 [features]
 fips = ["dragonfly-client-util/fips", "dragonfly-client-storage/fips"]
+rdma = ["dragonfly-client-storage/rdma"]
 
 [dependencies]
 dragonfly-client-core.workspace = true

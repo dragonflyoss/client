@@ -19,6 +19,9 @@ use crate::rdma::{self, PieceKind};
 use bytes::Bytes;
 use dragonfly_client_config::dfdaemon::Rdma;
 use dragonfly_client_core::{Error, Result};
+use dragonfly_client_metric::{
+    observe_rdma_phase, observe_rdma_read_operations, RdmaOutcome, RdmaPhase,
+};
 use dragonfly_client_rdma::timing::Stage;
 use dragonfly_client_rdma::{
     probe, ProbeOptions, ProbeResult, ResourceBudget, SessionError, SessionWorker,
@@ -124,6 +127,14 @@ impl Admission {
             None => None,
         };
         Ok((pieces, bytes))
+    }
+}
+
+fn native_outcome(error: &SessionError) -> RdmaOutcome {
+    match error {
+        SessionError::Timeout(_) => RdmaOutcome::Timeout,
+        SessionError::Cancelled => RdmaOutcome::Cancelled,
+        _ => RdmaOutcome::Failure,
     }
 }
 
@@ -247,8 +258,17 @@ impl RdmaClient {
         };
         let options = rdma::options(&self.config, addr);
         let stage = Stage::new("session_connect");
+        let started = Instant::now();
         let result = stage.finish(
             SessionWorker::connect_until(options, 1, self.budget.clone(), deadline, slot).await,
+        );
+        observe_rdma_phase(
+            RdmaPhase::Connect,
+            result
+                .as_ref()
+                .err()
+                .map_or(RdmaOutcome::Success, native_outcome),
+            started.elapsed(),
         );
         match result {
             Ok(worker) => Ok(worker),
@@ -283,7 +303,14 @@ impl RdmaClient {
         let deadline = Instant::now() + self.config.timeout;
         let permits = if let Some(admission) = &self.admission {
             let stage = Stage::new("admission_wait");
+            let started = Instant::now();
             let result = tokio::time::timeout_at(deadline.into(), admission.acquire(length)).await;
+            let outcome = match result {
+                Err(_) => RdmaOutcome::Timeout,
+                Ok(Err(_)) => RdmaOutcome::Failure,
+                Ok(Ok(_)) => RdmaOutcome::Success,
+            };
+            observe_rdma_phase(RdmaPhase::Admission, outcome, started.elapsed());
             Some(
                 stage.finish(
                     result
@@ -295,7 +322,14 @@ impl RdmaClient {
             None
         };
         let stage = Stage::new("session_checkout");
+        let started = Instant::now();
         let result = tokio::time::timeout_at(deadline.into(), self.connect(addr, deadline)).await;
+        let outcome = match result {
+            Err(_) => RdmaOutcome::Timeout,
+            Ok(Err(_)) => RdmaOutcome::Failure,
+            Ok(Ok(_)) => RdmaOutcome::Success,
+        };
+        observe_rdma_phase(RdmaPhase::Checkout, outcome, started.elapsed());
         let mut worker = stage.finish(
             result
                 .map_err(|_| Error::Rdma("RDMA session checkout timed out".into()))
@@ -330,6 +364,7 @@ impl RdmaClient {
 
             let data = Stage::new("read_total")
                 .finish(session.read_lease_segmented(export.region, max_read_bytes))?;
+            observe_rdma_read_operations(length.div_ceil(max_read_bytes.get() as u64));
             // Release ends the application exchange. It does not revoke access.
             let release = rdma::encode_release(export.id);
             let ack = Stage::new("release_ack").finish(session.exchange(&release))?;
@@ -339,7 +374,14 @@ impl RdmaClient {
             }
             Ok(Ok((data, metadata.digest, retire)))
         };
+        let started = Instant::now();
         let reply = worker.execute_until(deadline, transfer).await;
+        let outcome = match &reply {
+            Ok(Ok(_)) => RdmaOutcome::Success,
+            Ok(Err(_)) => RdmaOutcome::Failure,
+            Err(error) => native_outcome(error),
+        };
+        observe_rdma_phase(RdmaPhase::Transfer, outcome, started.elapsed());
         rdma::record_usage(&self.budget);
         let reply = reply.map_err(|err| match err {
             SessionError::Cancelled => Error::RdmaCancelled,

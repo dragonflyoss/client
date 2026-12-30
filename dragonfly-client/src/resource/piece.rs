@@ -20,14 +20,20 @@ use dragonfly_api::common::v2::{
     Hdfs, HuggingFace, ModelScope, ObjectStorage, OpenCsg, Range, TrafficType,
 };
 use dragonfly_client_backend::{BackendFactory, GetRequest};
-use dragonfly_client_config::dfdaemon::Config;
+use dragonfly_client_config::dfdaemon::{Config, RdmaMode};
 use dragonfly_client_core::{error::BackendError, Error, Result};
 use dragonfly_client_metric::{
     collect_backend_request_failure_metrics, collect_backend_request_finished_metrics,
     collect_backend_request_started_metrics, collect_download_piece_duration_metrics,
-    collect_download_piece_traffic_metrics,
+    collect_download_piece_traffic_metrics, collect_rdma_download_piece_metrics,
 };
-use dragonfly_client_storage::{io::RangeReader, metadata, Storage};
+use dragonfly_client_storage::{
+    client::{rdma::RdmaClient, PieceContentStream},
+    io::RangeReader,
+    metadata,
+    rdma::{PieceKind, MAX_TRANSFER_SIZE},
+    Storage,
+};
 use dragonfly_client_util::net::format_socket_addr;
 use leaky_bucket::RateLimiter;
 use reqwest::header::HeaderMap;
@@ -69,6 +75,9 @@ pub struct Piece {
     /// The QUIC piece downloader.
     quic_downloader: Arc<dyn piece_downloader::Downloader>,
 
+    /// The shared RDMA piece client, when available.
+    rdma_client: Option<RdmaClient>,
+
     /// The backend factory.
     backend_factory: Arc<BackendFactory>,
 
@@ -82,6 +91,18 @@ pub struct Piece {
     back_to_source_bandwidth_limiter: Arc<RateLimiter>,
 }
 
+struct ParentPiece<'a> {
+    kind: PieceKind,
+    id: &'a str,
+    task_id: &'a str,
+    host_id: &'a str,
+    number: u32,
+    offset: u64,
+    length: u64,
+    is_prefetch: bool,
+    parent: &'a piece_collector::CollectedParent,
+}
+
 /// Implements the piece manager.
 impl Piece {
     /// Returns a new Piece.
@@ -92,6 +113,7 @@ impl Piece {
         download_bandwidth_limiter: Arc<RateLimiter>,
         prefetch_bandwidth_limiter: Arc<RateLimiter>,
         back_to_source_bandwidth_limiter: Arc<RateLimiter>,
+        rdma_client: Option<RdmaClient>,
     ) -> Result<Self> {
         Ok(Self {
             config: config.clone(),
@@ -99,6 +121,7 @@ impl Piece {
             tcp_downloader: piece_downloader::DownloaderFactory::new("tcp", config.clone())?
                 .build(),
             quic_downloader: piece_downloader::DownloaderFactory::new("quic", config)?.build(),
+            rdma_client,
             backend_factory,
             download_bandwidth_limiter,
             prefetch_bandwidth_limiter,
@@ -412,67 +435,18 @@ impl Piece {
 
         // Record the start time.
         let start_time = Instant::now();
-        let (mut stream, offset, digest) = match (
-            self.config.download.protocol.as_str(),
-            parent.download_ip,
-            parent.download_tcp_port,
-            parent.download_quic_port,
-        ) {
-            ("tcp", Some(ip), Some(port), _) => {
-                self.tcp_downloader
-                    .download_piece(
-                        &format_socket_addr(IpAddr::from_str(&ip)?, port as u16),
-                        number,
-                        host_id,
-                        task_id,
-                    )
-                    .await?
-            }
-            ("quic", Some(ip), _, Some(port)) => {
-                self.quic_downloader
-                    .download_piece(
-                        &format_socket_addr(IpAddr::from_str(&ip)?, port as u16),
-                        number,
-                        host_id,
-                        task_id,
-                    )
-                    .await?
-            }
-            _ => {
-                warn!("fall back to grpc downloader");
-                let host = parent.host.clone().ok_or_else(|| {
-                    error!("parent host is empty");
-                    Error::InvalidPeer(parent.id.clone())
-                })?;
-
-                self.tcp_downloader
-                    .download_piece(
-                        &format_socket_addr(IpAddr::from_str(&host.ip)?, host.port as u16),
-                        number,
-                        host_id,
-                        task_id,
-                    )
-                    .await
-                    .inspect_err(|err| {
-                        error!("download piece failed: {}", err);
-                    })?
-            }
-        };
-
-        // Record the finish of downloading piece.
         match self
-            .storage
-            .download_piece_from_parent_finished(
-                piece_id,
+            .download_parent_piece(ParentPiece {
+                kind: PieceKind::Regular,
+                is_prefetch,
+                id: piece_id,
                 task_id,
+                host_id,
+                number,
                 offset,
                 length,
-                digest.as_str(),
-                parent.id.as_str(),
-                is_prefetch,
-                &mut stream,
-                self.config.storage.write_piece_timeout,
-            )
+                parent: &parent,
+            })
             .await
         {
             Ok(piece) => {
@@ -787,65 +761,18 @@ impl Piece {
 
         // Record the start time.
         let start_time = Instant::now();
-        let (mut stream, offset, digest) = match (
-            self.config.download.protocol.as_str(),
-            parent.download_ip,
-            parent.download_tcp_port,
-            parent.download_quic_port,
-        ) {
-            ("tcp", Some(ip), Some(port), _) => {
-                self.tcp_downloader
-                    .download_persistent_piece(
-                        &format_socket_addr(IpAddr::from_str(&ip)?, port as u16),
-                        number,
-                        host_id,
-                        task_id,
-                    )
-                    .await?
-            }
-            ("quic", Some(ip), _, Some(port)) => {
-                self.quic_downloader
-                    .download_persistent_piece(
-                        &format_socket_addr(IpAddr::from_str(&ip)?, port as u16),
-                        number,
-                        host_id,
-                        task_id,
-                    )
-                    .await?
-            }
-            _ => {
-                warn!("fall back to grpc downloader");
-                let host = parent.host.clone().ok_or_else(|| {
-                    error!("parent host is empty");
-                    Error::InvalidPeer(parent.id.clone())
-                })?;
-
-                self.tcp_downloader
-                    .download_persistent_piece(
-                        &format_socket_addr(IpAddr::from_str(&host.ip)?, host.port as u16),
-                        number,
-                        host_id,
-                        task_id,
-                    )
-                    .await
-                    .inspect_err(|err| {
-                        error!("download persistent piece failed: {}", err);
-                    })?
-            }
-        };
-
-        // Record the finish of downloading piece.
         match self
-            .storage
-            .download_persistent_piece_from_parent_finished(
-                piece_id,
+            .download_parent_piece(ParentPiece {
+                kind: PieceKind::Persistent,
+                is_prefetch: false,
+                id: piece_id,
                 task_id,
+                host_id,
+                number,
                 offset,
                 length,
-                digest.as_str(),
-                parent.id.as_str(),
-                &mut stream,
-            )
+                parent: &parent,
+            })
             .await
         {
             Ok(piece) => {
@@ -1162,65 +1089,18 @@ impl Piece {
 
         // Record the start time.
         let start_time = Instant::now();
-        let (mut stream, offset, digest) = match (
-            self.config.download.protocol.as_str(),
-            parent.download_ip,
-            parent.download_tcp_port,
-            parent.download_quic_port,
-        ) {
-            ("tcp", Some(ip), Some(port), _) => {
-                self.tcp_downloader
-                    .download_persistent_cache_piece(
-                        &format_socket_addr(IpAddr::from_str(&ip)?, port as u16),
-                        number,
-                        host_id,
-                        task_id,
-                    )
-                    .await?
-            }
-            ("quic", Some(ip), _, Some(port)) => {
-                self.quic_downloader
-                    .download_persistent_cache_piece(
-                        &format_socket_addr(IpAddr::from_str(&ip)?, port as u16),
-                        number,
-                        host_id,
-                        task_id,
-                    )
-                    .await?
-            }
-            _ => {
-                warn!("fall back to grpc downloader");
-                let host = parent.host.clone().ok_or_else(|| {
-                    error!("parent host is empty");
-                    Error::InvalidPeer(parent.id.clone())
-                })?;
-
-                self.tcp_downloader
-                    .download_persistent_cache_piece(
-                        &format_socket_addr(IpAddr::from_str(&host.ip)?, host.port as u16),
-                        number,
-                        host_id,
-                        task_id,
-                    )
-                    .await
-                    .inspect_err(|err| {
-                        error!("download persistent cache piece failed: {}", err);
-                    })?
-            }
-        };
-
-        // Record the finish of downloading piece.
         match self
-            .storage
-            .download_persistent_cache_piece_from_parent_finished(
-                piece_id,
+            .download_parent_piece(ParentPiece {
+                kind: PieceKind::PersistentCache,
+                is_prefetch: false,
+                id: piece_id,
                 task_id,
+                host_id,
+                number,
                 offset,
                 length,
-                digest.as_str(),
-                parent.id.as_str(),
-                &mut stream,
-            )
+                parent: &parent,
+            })
             .await
         {
             Ok(piece) => {
@@ -1239,18 +1119,252 @@ impl Piece {
             }
         }
     }
+
+    async fn download_parent_piece(&self, piece: ParentPiece<'_>) -> Result<metadata::Piece> {
+        let mode = self.config.storage.rdma.mode;
+        let socket_protocol = &self.config.download.protocol;
+        if mode == RdmaMode::Off {
+            return self
+                .download_socket_piece(&piece, socket_protocol, false)
+                .await;
+        }
+        if piece.length == 0 || piece.length > MAX_TRANSFER_SIZE as u64 {
+            return if mode == RdmaMode::Require {
+                collect_rdma_download_piece_metrics("failed");
+                Err(Error::Rdma(format!(
+                    "piece length {} is outside the RDMA range 1..={MAX_TRANSFER_SIZE} bytes",
+                    piece.length
+                )))
+            } else {
+                collect_rdma_download_piece_metrics("unavailable");
+                self.download_socket_piece(&piece, socket_protocol, false)
+                    .await
+            };
+        }
+
+        let (Some(client), Some(addr)) = (&self.rdma_client, piece.parent.download_rdma_addr)
+        else {
+            collect_rdma_download_piece_metrics("unavailable");
+            return match mode {
+                RdmaMode::Require => Err(Error::Rdma(if self.rdma_client.is_none() {
+                    "local RDMA transport is unavailable".into()
+                } else {
+                    format!(
+                        "parent {} did not advertise a usable RDMA v2 endpoint",
+                        piece.parent.id
+                    )
+                })),
+                _ => {
+                    self.download_socket_piece(&piece, socket_protocol, false)
+                        .await
+                }
+            };
+        };
+
+        let content = client
+            .download_piece(
+                addr,
+                piece.kind,
+                piece.task_id,
+                piece.number,
+                piece.offset,
+                piece.length,
+            )
+            .await;
+        self.finish_rdma_attempt(&piece, content).await
+    }
+
+    async fn finish_rdma_attempt(
+        &self,
+        piece: &ParentPiece<'_>,
+        content: Result<(PieceContentStream, u64, String)>,
+    ) -> Result<metadata::Piece> {
+        let mode = self.config.storage.rdma.mode;
+        let content = match content {
+            Ok(content) => content,
+            Err(err @ (Error::Rdma(_) | Error::RdmaBusy | Error::RdmaProtocol(_)))
+                if mode == RdmaMode::Prefer =>
+            {
+                collect_rdma_download_piece_metrics("fallback_transfer");
+                debug!(parent = %piece.parent.id, %err, "RDMA transfer failed, retrying with TCP");
+                return self.download_socket_piece(piece, "tcp", true).await;
+            }
+            Err(err) => {
+                collect_rdma_download_piece_metrics("failed");
+                return Err(err);
+            }
+        };
+
+        let started = tracing::enabled!(target: "dragonfly_rdma_perf", tracing::Level::DEBUG)
+            .then(std::time::Instant::now);
+        let result = self.write_parent_piece(piece, content).await;
+        if let Some(started) = started {
+            tracing::debug!(target: "dragonfly_rdma_perf", task_id = %piece.task_id,
+                number = piece.number, length = piece.length, phase = "validate_write",
+                elapsed_us = started.elapsed().as_micros() as u64, success = result.is_ok());
+        }
+        match result {
+            Ok(metadata) => {
+                collect_rdma_download_piece_metrics("success");
+                debug!(parent = %piece.parent.id, piece = piece.number, "downloaded piece over RDMA");
+                Ok(metadata)
+            }
+            Err(err @ Error::DigestMismatch(..)) if mode == RdmaMode::Prefer => {
+                // Writes completed before the digest check. Keep the claim
+                // across the TCP overwrite so another downloader cannot race it.
+                collect_rdma_download_piece_metrics("fallback_digest");
+                debug!(parent = %piece.parent.id, %err, "RDMA digest failed, retrying with TCP");
+                self.download_socket_piece(piece, "tcp", true).await
+            }
+            Err(err) => {
+                collect_rdma_download_piece_metrics("failed");
+                Err(err)
+            }
+        }
+    }
+
+    async fn download_socket_piece(
+        &self,
+        piece: &ParentPiece<'_>,
+        protocol: &str,
+        rdma_retry: bool,
+    ) -> Result<metadata::Piece> {
+        let parent = piece.parent;
+        let (downloader, ip, port, protocol) = match (
+            protocol,
+            parent.download_ip.as_deref(),
+            parent.download_tcp_port,
+            parent.download_quic_port,
+        ) {
+            ("tcp", Some(ip), Some(port), _) => (&self.tcp_downloader, ip, port, "tcp"),
+            ("quic", Some(ip), _, Some(port)) => (&self.quic_downloader, ip, port, "quic"),
+            _ if rdma_retry => {
+                return Err(Error::Rdma(format!(
+                    "parent {} did not advertise a TCP storage endpoint",
+                    parent.id
+                )));
+            }
+            _ => {
+                warn!("peer storage endpoint unavailable, trying host address");
+                let host = parent
+                    .host
+                    .as_ref()
+                    .ok_or_else(|| Error::InvalidPeer(parent.id.clone()))?;
+                (&self.tcp_downloader, host.ip.as_str(), host.port, "tcp")
+            }
+        };
+        let port = u16::try_from(port)
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(|| Error::InvalidPeer(parent.id.clone()))?;
+        let addr = format_socket_addr(IpAddr::from_str(ip)?, port);
+        let content = match piece.kind {
+            PieceKind::Regular => {
+                downloader
+                    .download_piece(&addr, piece.number, piece.host_id, piece.task_id)
+                    .await?
+            }
+            PieceKind::Persistent => {
+                downloader
+                    .download_persistent_piece(&addr, piece.number, piece.host_id, piece.task_id)
+                    .await?
+            }
+            PieceKind::PersistentCache => {
+                downloader
+                    .download_persistent_cache_piece(
+                        &addr,
+                        piece.number,
+                        piece.host_id,
+                        piece.task_id,
+                    )
+                    .await?
+            }
+        };
+        if rdma_retry {
+            if content.1 != piece.offset {
+                return Err(Error::Rdma(format!(
+                    "TCP fallback returned offset {}, expected {}",
+                    content.1, piece.offset
+                )));
+            }
+            if content.2.is_empty() {
+                return Err(Error::Rdma("TCP fallback returned no piece digest".into()));
+            }
+        }
+        let result = self.write_parent_piece(piece, content).await;
+        if result.is_ok() {
+            debug!(parent = %piece.parent.id, piece = piece.number, protocol, "downloaded piece from peer");
+        }
+        result
+    }
+
+    async fn write_parent_piece(
+        &self,
+        piece: &ParentPiece<'_>,
+        (mut stream, offset, digest): (PieceContentStream, u64, String),
+    ) -> Result<metadata::Piece> {
+        match piece.kind {
+            PieceKind::Regular => {
+                self.storage
+                    .download_piece_from_parent_finished(
+                        piece.id,
+                        piece.task_id,
+                        offset,
+                        piece.length,
+                        &digest,
+                        &piece.parent.id,
+                        piece.is_prefetch,
+                        &mut stream,
+                        self.config.storage.write_piece_timeout,
+                    )
+                    .await
+            }
+            PieceKind::Persistent => {
+                self.storage
+                    .download_persistent_piece_from_parent_finished(
+                        piece.id,
+                        piece.task_id,
+                        offset,
+                        piece.length,
+                        &digest,
+                        &piece.parent.id,
+                        &mut stream,
+                    )
+                    .await
+            }
+            PieceKind::PersistentCache => {
+                self.storage
+                    .download_persistent_cache_piece_from_parent_finished(
+                        piece.id,
+                        piece.task_id,
+                        offset,
+                        piece.length,
+                        &digest,
+                        &piece.parent.id,
+                        &mut stream,
+                    )
+                    .await
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use bytes::Bytes;
+    use futures::StreamExt;
     use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tempfile::tempdir;
 
     async fn piece(dir: &Path) -> Piece {
-        let config = Arc::new(Config::default());
+        piece_with_config(dir, Config::default()).await
+    }
+
+    async fn piece_with_config(dir: &Path, config: Config) -> Piece {
+        let config = Arc::new(config);
         let storage = Arc::new(
             Storage::new(config.clone(), dir, dir.to_path_buf())
                 .await
@@ -1264,8 +1378,305 @@ mod tests {
             Arc::new(RateLimiter::builder().build()),
             Arc::new(RateLimiter::builder().build()),
             Arc::new(RateLimiter::builder().build()),
+            None,
         )
         .unwrap()
+    }
+
+    #[derive(Default)]
+    struct TcpPiece(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl piece_downloader::Downloader for TcpPiece {
+        async fn download_piece(
+            &self,
+            addr: &str,
+            number: u32,
+            _: &str,
+            _: &str,
+        ) -> Result<(PieceContentStream, u64, String)> {
+            assert_eq!((addr, number), ("127.0.0.1:65001", 0));
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let stream = futures::stream::iter([Ok(bytes::Bytes::from_static(b"hello"))]).boxed();
+            Ok((stream, 0, "crc32:907060870".into()))
+        }
+
+        async fn download_persistent_piece(
+            &self,
+            _: &str,
+            _: u32,
+            _: &str,
+            _: &str,
+        ) -> Result<(PieceContentStream, u64, String)> {
+            unreachable!()
+        }
+
+        async fn download_persistent_cache_piece(
+            &self,
+            _: &str,
+            _: u32,
+            _: &str,
+            _: &str,
+        ) -> Result<(PieceContentStream, u64, String)> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_rdma_preserves_configured_quic_and_legacy_host_fallback() {
+        for mode in [RdmaMode::Off, RdmaMode::Prefer, RdmaMode::Require] {
+            for legacy in [false, true] {
+                let dir = tempdir().unwrap();
+                let mut config = Config::default();
+                config.storage.rdma.mode = mode;
+                config.download.protocol = "quic".into();
+                let mut piece = piece_with_config(dir.path(), config).await;
+                let tcp = Arc::new(TcpPiece::default());
+                let quic = Arc::new(TcpPiece::default());
+                piece.tcp_downloader = tcp.clone();
+                piece.quic_downloader = quic.clone();
+                let task_id = "0".repeat(64);
+                let piece_id = piece.id(&task_id, 0);
+                piece
+                    .storage
+                    .download_task_started(&task_id, 5, 5, None)
+                    .await
+                    .unwrap();
+                let parent = piece_collector::CollectedParent {
+                    id: "parent-1".into(),
+                    download_ip: (!legacy).then(|| "127.0.0.1".into()),
+                    download_quic_port: (!legacy).then_some(65001),
+                    host: Some(dragonfly_api::common::v2::Host {
+                        ip: "127.0.0.1".into(),
+                        port: 65001,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let result = piece
+                    .download_from_parent(&piece_id, "host-1", &task_id, 0, 0, 5, parent, false)
+                    .await;
+                if mode != RdmaMode::Require {
+                    let metadata = result.unwrap();
+                    assert!(metadata.is_finished());
+                    assert_eq!(metadata.parent_id.as_deref(), Some("parent-1"));
+                    assert_eq!(piece.storage.get_piece(&piece_id).unwrap(), Some(metadata));
+                } else {
+                    assert!(matches!(result, Err(Error::Rdma(_))));
+                    assert_eq!(piece.storage.get_piece(&piece_id).unwrap(), None);
+                }
+                assert_eq!(
+                    tcp.0.load(Ordering::Relaxed),
+                    usize::from(legacy && mode != RdmaMode::Require)
+                );
+                assert_eq!(
+                    quic.0.load(Ordering::Relaxed),
+                    usize::from(!legacy && mode != RdmaMode::Require)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_piece_uses_configured_transport_or_reports_rdma_limit() {
+        let dir = tempdir().unwrap();
+        let mut config = Config::default();
+        config.storage.rdma.mode = RdmaMode::Require;
+        let piece = piece_with_config(dir.path(), config).await;
+        let parent = piece_collector::CollectedParent {
+            id: "oversized-peer".into(),
+            download_ip: Some("127.0.0.1".into()),
+            download_quic_port: Some(65001),
+            download_rdma_addr: Some("127.0.0.1:65007".parse().unwrap()),
+            ..Default::default()
+        };
+        let request = |length| ParentPiece {
+            kind: PieceKind::Regular,
+            is_prefetch: false,
+            id: "piece",
+            task_id: "task",
+            host_id: "host",
+            number: 0,
+            offset: 0,
+            length,
+            parent: &parent,
+        };
+        let limit = MAX_TRANSFER_SIZE as u64;
+        for length in [0, limit, limit + 1] {
+            let error = piece
+                .download_parent_piece(request(length))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::Rdma(message)
+            if if length == limit {
+                message.contains("local RDMA transport is unavailable")
+            } else {
+                message.contains(&format!("piece length {length}"))
+            }));
+        }
+        let prefer_dir = tempdir().unwrap();
+        let mut config = Config::default();
+        config.storage.rdma.mode = RdmaMode::Prefer;
+        config.download.protocol = "quic".into();
+        let mut piece = piece_with_config(prefer_dir.path(), config).await;
+        let quic = Arc::new(TcpPiece::default());
+        piece.quic_downloader = quic.clone();
+        assert!(matches!(
+            piece.download_parent_piece(request(limit + 1)).await,
+            Err(Error::IO(_))
+        ));
+        assert_eq!(quic.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn rdma_transfer_or_digest_failure_replays_the_whole_piece_once() {
+        let cases = [
+            (
+                Err(Error::Rdma(
+                    "peer disconnected while reading a piece".into(),
+                )),
+                true,
+                false,
+            ),
+            (Err(Error::Rdma("Read timed out".into())), true, false),
+            (Err(Error::RdmaCancelled), false, false),
+            (Err(Error::RdmaBusy), true, false),
+            (
+                Err(Error::RdmaProtocol("invalid acknowledgement".into())),
+                true,
+                false,
+            ),
+            (
+                Err(Error::PieceNotFound("remote piece".into())),
+                false,
+                false,
+            ),
+            (
+                Ok((
+                    futures::stream::iter([Ok(bytes::Bytes::from_static(b"hello"))]).boxed(),
+                    0,
+                    "crc32:907060870".into(),
+                )),
+                false,
+                true,
+            ),
+            (
+                Ok((
+                    futures::stream::iter([Ok(bytes::Bytes::from_static(b"wrong"))]).boxed(),
+                    0,
+                    "crc32:907060870".into(),
+                )),
+                true,
+                false,
+            ),
+        ];
+        for (result, should_retry, remove_file) in cases {
+            let dir = tempdir().unwrap();
+            let mut config = Config::default();
+            config.storage.rdma.mode = RdmaMode::Prefer;
+            let mut piece = piece_with_config(dir.path(), config).await;
+            let tcp = Arc::new(TcpPiece::default());
+            piece.tcp_downloader = tcp.clone();
+            let task_id = "0".repeat(64);
+            let piece_id = piece.id(&task_id, 0);
+            piece
+                .storage
+                .download_task_started(&task_id, 5, 5, None)
+                .await
+                .unwrap();
+            piece
+                .storage
+                .download_piece_started(&piece_id, 0, 0, 5)
+                .await
+                .unwrap();
+            if remove_file {
+                tokio::fs::remove_file(
+                    dir.path()
+                        .join(dragonfly_client_storage::content::DEFAULT_CONTENT_DIR)
+                        .join(dragonfly_client_storage::content::DEFAULT_TASK_DIR)
+                        .join(&task_id[..3])
+                        .join(&task_id),
+                )
+                .await
+                .unwrap();
+            }
+            let parent = piece_collector::CollectedParent {
+                id: "parent-1".into(),
+                download_ip: Some("127.0.0.1".into()),
+                download_tcp_port: Some(65001),
+                ..Default::default()
+            };
+            let request = ParentPiece {
+                kind: PieceKind::Regular,
+                is_prefetch: false,
+                id: &piece_id,
+                task_id: &task_id,
+                host_id: "host-1",
+                number: 0,
+                offset: 0,
+                length: 5,
+                parent: &parent,
+            };
+            let outcome = piece.finish_rdma_attempt(&request, result).await;
+            if !should_retry {
+                assert!(matches!(
+                    outcome,
+                    Err(Error::RdmaCancelled
+                        | Error::IO(_)
+                        | Error::PieceNotFound(_)
+                        | Error::VortexProtocolStatus(..))
+                ));
+                assert_eq!(tcp.0.load(Ordering::Relaxed), 0);
+                assert!(!piece
+                    .storage
+                    .get_piece(&piece_id)
+                    .unwrap()
+                    .unwrap()
+                    .is_finished());
+                continue;
+            }
+            let metadata = outcome.unwrap();
+            assert_eq!(tcp.0.load(Ordering::Relaxed), 1);
+            assert!(metadata.is_finished());
+            assert_eq!(piece.storage.get_piece(&piece_id).unwrap(), Some(metadata));
+            let (_, mut reader) = piece
+                .storage
+                .upload_piece(&piece_id, &task_id, None)
+                .await
+                .unwrap();
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, b"hello");
+        }
+    }
+
+    #[tokio::test]
+    async fn require_never_falls_back_on_remote_rdma_capacity() {
+        let dir = tempdir().unwrap();
+        let mut config = Config::default();
+        config.storage.rdma.mode = RdmaMode::Require;
+        let mut piece = piece_with_config(dir.path(), config).await;
+        let tcp = Arc::new(TcpPiece::default());
+        piece.tcp_downloader = tcp.clone();
+        let parent = piece_collector::CollectedParent::default();
+        let request = ParentPiece {
+            kind: PieceKind::Regular,
+            is_prefetch: false,
+            id: "piece",
+            task_id: "task",
+            host_id: "host",
+            number: 0,
+            offset: 0,
+            length: 5,
+            parent: &parent,
+        };
+        assert!(matches!(
+            piece
+                .finish_rdma_attempt(&request, Err(Error::RdmaBusy))
+                .await,
+            Err(Error::RdmaBusy)
+        ));
+        assert_eq!(tcp.0.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

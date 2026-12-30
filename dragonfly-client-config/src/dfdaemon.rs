@@ -552,9 +552,7 @@ pub struct Download {
     /// The download server configuration for dfdaemon.
     pub server: DownloadServer,
 
-    /// The protocol that peers use to download piece (e.g., "tcp", "quic").
-    /// When dfdaemon acts as a parent, it announces this protocol so downstream
-    /// peers fetch pieces using it.
+    /// The peer download protocol when RDMA is off ("tcp" or "quic").
     #[serde(default = "default_download_protocol")]
     pub protocol: String,
 
@@ -1139,6 +1137,9 @@ pub struct Storage {
     /// The storage server configuration for dfdaemon.
     pub server: StorageServer,
 
+    /// The RDMA transport configuration for peer piece transfers.
+    pub rdma: Rdma,
+
     /// The writeback mode for written piece ranges, default is async.
     #[serde(default)]
     pub writeback_mode: WritebackMode,
@@ -1214,6 +1215,7 @@ impl Default for Storage {
     fn default() -> Self {
         Storage {
             server: StorageServer::default(),
+            rdma: Rdma::default(),
             writeback_mode: WritebackMode::default(),
             dir: crate::default_storage_dir(),
             keep: default_storage_keep(),

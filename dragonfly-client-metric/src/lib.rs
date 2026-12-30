@@ -14,6 +14,12 @@
  * limitations under the License.
  */
 
+mod rdma;
+pub use rdma::{
+    observe_rdma_phase, observe_rdma_read_operations, register_rdma_resources, RdmaOutcome,
+    RdmaPhase,
+};
+
 use bytes::Bytes;
 use dragonfly_api::common::v2::{Range, TrafficType};
 use dragonfly_client_config::{
@@ -226,6 +232,20 @@ pub static DOWNLOAD_PIECE_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
         .subsystem(dragonfly_client_config::NAME)
         .buckets(exponential_buckets(1.0, 2.0, 24).unwrap()),
         &["type"],
+    )
+    .expect("metric can be created")
+});
+
+/// Counts the outcomes of RDMA peer piece downloads.
+static RDMA_DOWNLOAD_PIECE_COUNT: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "rdma_download_piece_total",
+            "Outcomes of RDMA peer piece downloads.",
+        )
+        .namespace(dragonfly_client_config::SERVICE_NAME)
+        .subsystem(dragonfly_client_config::NAME),
+        &["outcome"],
     )
     .expect("metric can be created")
 });
@@ -687,6 +707,10 @@ fn register_custom_metrics() {
         .expect("metric can be registered");
 
     REGISTRY
+        .register(Box::new(RDMA_DOWNLOAD_PIECE_COUNT.clone()))
+        .expect("metric can be registered");
+
+    REGISTRY
         .register(Box::new(UPLOAD_TRAFFIC.clone()))
         .expect("metric can be registered");
 
@@ -818,6 +842,7 @@ fn reset_custom_metrics() {
     CONCURRENT_UPLOAD_PIECE_GAUGE.reset();
     DOWNLOAD_TRAFFIC.reset();
     DOWNLOAD_PIECE_DURATION.reset();
+    RDMA_DOWNLOAD_PIECE_COUNT.reset();
     UPLOAD_TRAFFIC.reset();
     DOWNLOAD_TASK_DURATION.reset();
     BACKEND_REQUEST_COUNT.reset();
@@ -1126,6 +1151,13 @@ pub fn collect_download_piece_duration_metrics(typ: &TrafficType, cost: Duration
     DOWNLOAD_PIECE_DURATION
         .with_label_values(&[typ.as_str_name()])
         .observe(cost.as_millis() as f64);
+}
+
+/// Collects the outcome of an RDMA peer piece download.
+pub fn collect_rdma_download_piece_metrics(outcome: &str) {
+    RDMA_DOWNLOAD_PIECE_COUNT
+        .with_label_values(&[outcome])
+        .inc();
 }
 
 /// Collects the upload piece started metrics.

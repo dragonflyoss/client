@@ -13,6 +13,7 @@ edition.workspace = true
 [dependencies]
 dragonfly-api.workspace = true
 dragonfly-client-config.workspace = true
+dragonfly-client-rdma.workspace = true
 dragonfly-client-util.workspace = true
 bytes.workspace = true
 http-body-util.workspace = true
