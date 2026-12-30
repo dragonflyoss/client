@@ -25,6 +25,7 @@ use page_cache::PageCache;
 use piece_notifier::{Claim, PieceNotifier};
 use reqwest::header::HeaderMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::{
@@ -92,6 +93,10 @@ pub struct Storage {
     /// Mutex guarding the concurrent creation of the tasks by image and deletion of
     /// the images.
     mutex: Mutex<()>,
+
+    /// Number of consecutive local storage IO errors observed since the last
+    /// successful local storage IO operation.
+    consecutive_io_errors: AtomicU32,
 }
 
 /// Implements the storage.
@@ -112,7 +117,32 @@ impl Storage {
             piece_notifier: PieceNotifier::default(),
             page_cache: PageCache::new(),
             mutex: Mutex::new(()),
+            consecutive_io_errors: AtomicU32::new(0),
         })
+    }
+
+    /// Returns the number of consecutive local storage IO errors observed since
+    /// the last successful local storage IO operation.
+    pub fn consecutive_io_errors(&self) -> u32 {
+        self.consecutive_io_errors.load(Ordering::Relaxed)
+    }
+
+    /// Updates the consecutive local storage IO error counter from the result
+    /// of a local content read or write. Only `Error::IO` counts as an IO
+    /// error; logical errors such as a missing piece do not.
+    pub fn record_io_result<T>(&self, result: &Result<T>) {
+        match result {
+            Ok(_) => {
+                if self.consecutive_io_errors.load(Ordering::Relaxed) > 0 {
+                    self.consecutive_io_errors.store(0, Ordering::Relaxed);
+                }
+            }
+            Err(Error::IO(err)) => {
+                let count = self.consecutive_io_errors.fetch_add(1, Ordering::Relaxed) + 1;
+                warn!("local storage io error (consecutive: {}): {}", count, err);
+            }
+            Err(_) => {}
+        }
     }
 
     /// Returns the total space of the disk.
@@ -957,10 +987,12 @@ impl Storage {
     where
         S: Stream<Item = std::io::Result<Bytes>> + Unpin + ?Sized,
     {
-        let response = self
+        let result = self
             .content
             .write_piece_from_stream(task_id, offset, length, is_prefetch, stream)
-            .await?;
+            .await;
+        self.record_io_result(&result);
+        let response = result?;
 
         let digest = Digest::new(Algorithm::Crc32, response.hash);
         self.metadata.download_piece_finished(
@@ -1026,10 +1058,12 @@ impl Storage {
     where
         S: Stream<Item = std::io::Result<Bytes>> + Unpin + ?Sized,
     {
-        let response = self
+        let result = self
             .content
             .write_piece_from_stream(task_id, offset, length, is_prefetch, stream)
-            .await?;
+            .await;
+        self.record_io_result(&result);
+        let response = result?;
 
         let length = response.length;
         let digest = Digest::new(Algorithm::Crc32, response.hash);
@@ -1090,11 +1124,12 @@ impl Storage {
         self.metadata.upload_task_started(task_id);
 
         // Return the piece metadata and the content of the piece.
-        match self
+        let result = self
             .content
             .read_piece(task_id, piece.offset, piece.length, range)
-            .await
-        {
+            .await;
+        self.record_io_result(&result);
+        match result {
             Ok(reader) => {
                 // Finish uploading the task.
                 self.metadata.upload_task_finished(task_id);
@@ -2768,5 +2803,28 @@ mod tests {
             storage.metadata.get_images_by_task(TASK_ID).unwrap().len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn record_io_result_counts_only_io_errors_and_resets_on_success() {
+        let dir = tempdir().unwrap();
+        let storage = storage(dir.path()).await;
+        assert_eq!(storage.consecutive_io_errors(), 0);
+
+        // Non-IO errors do not affect the counter.
+        storage.record_io_result::<()>(&Err(Error::PieceNotFound("p".to_string())));
+        assert_eq!(storage.consecutive_io_errors(), 0);
+
+        storage.record_io_result::<()>(&Err(Error::IO(std::io::Error::other("disk dead"))));
+        storage.record_io_result::<()>(&Err(Error::IO(std::io::Error::other("disk dead"))));
+        assert_eq!(storage.consecutive_io_errors(), 2);
+
+        // A non-IO error neither increments nor resets the counter.
+        storage.record_io_result::<()>(&Err(Error::PieceNotFound("p".to_string())));
+        assert_eq!(storage.consecutive_io_errors(), 2);
+
+        // A successful IO clears the counter.
+        storage.record_io_result(&Ok(()));
+        assert_eq!(storage.consecutive_io_errors(), 0);
     }
 }

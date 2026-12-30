@@ -367,6 +367,7 @@ async fn main() -> Result<(), anyhow::Error> {
         id_generator.host_id(),
         scheduler_client.clone(),
         system_monitor.clone(),
+        storage.clone(),
         shutdown.clone(),
         shutdown_complete_tx.clone(),
     )

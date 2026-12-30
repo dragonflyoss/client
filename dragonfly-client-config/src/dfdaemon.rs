@@ -761,6 +761,18 @@ pub struct Upload {
     /// Indicates whether disable to share data for other peers.
     pub disable_shared: bool,
 
+    /// The number of consecutive local storage IO errors after which dfdaemon
+    /// announces `disableShared = true` to the scheduler until a local storage
+    /// IO operation succeeds again. Set to 0 to disable.
+    #[serde(default = "default_upload_storage_error_threshold")]
+    pub storage_error_threshold: u32,
+
+    /// Path to a sentinel file; while it exists, dfdaemon announces
+    /// `disableShared = true` to the scheduler, so node maintenance can stop
+    /// P2P sharing without restarting dfdaemon. Defaults to
+    /// `<storage.dir>/.disable_shared`.
+    pub disable_shared_file: Option<PathBuf>,
+
     /// The rate limit of the upload speed in GB/MB/KB per second.
     #[serde(with = "bytesize_serde", default = "default_upload_bandwidth_limit")]
     pub bandwidth_limit: ByteSize,
@@ -773,9 +785,16 @@ impl Default for Upload {
             server: UploadServer::default(),
             client: UploadClient::default(),
             disable_shared: false,
+            storage_error_threshold: default_upload_storage_error_threshold(),
+            disable_shared_file: None,
             bandwidth_limit: default_upload_bandwidth_limit(),
         }
     }
+}
+
+#[inline]
+fn default_upload_storage_error_threshold() -> u32 {
+    5
 }
 
 /// The manager configuration for dfdaemon.
@@ -2177,6 +2196,8 @@ mod tests {
                         "key": "/etc/ssl/private/client.pem"
                     },
                     "disableShared": false,
+                    "storageErrorThreshold": 3,
+                    "disableSharedFile": "/run/dragonfly/disable_shared",
                     "bandwidthLimit": "10GB"
                 }"#,
                 |upload| {
@@ -2209,6 +2230,11 @@ mod tests {
                         Some(PathBuf::from("/etc/ssl/private/client.pem"))
                     );
                     assert!(!upload.disable_shared);
+                    assert_eq!(upload.storage_error_threshold, 3);
+                    assert_eq!(
+                        upload.disable_shared_file,
+                        Some(PathBuf::from("/run/dragonfly/disable_shared"))
+                    );
                     assert_eq!(upload.bandwidth_limit, ByteSize::gb(10));
                 },
             ),
@@ -2224,6 +2250,8 @@ mod tests {
                 assert!(upload.client.cert.is_none());
                 assert!(upload.client.key.is_none());
                 assert!(!upload.disable_shared);
+                assert_eq!(upload.storage_error_threshold, 5);
+                assert!(upload.disable_shared_file.is_none());
                 assert_eq!(upload.bandwidth_limit, ByteSize::gb(50));
             }),
         ];
