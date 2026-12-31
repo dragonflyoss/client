@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+use crate::metadata::TaskUploadGuard;
 use bytes::{Bytes, BytesMut};
 use dragonfly_client_core::{Error, Result};
 use dragonfly_client_util::buffer_pool::BufferPool;
@@ -82,6 +83,10 @@ pub struct RangeReader {
 
     /// The buffer pool the read buffers are checked out from.
     buffer_pool: BufferPool,
+
+    /// Keeps the owning task marked as uploading until the reader (or the
+    /// zero-copy sender taking it via `into_parts`) is dropped.
+    upload_guard: Option<TaskUploadGuard>,
 }
 
 /// Implements the range reader.
@@ -105,19 +110,28 @@ impl RangeReader {
             filled: 0,
             state: RangeReaderState::Idle,
             buffer_pool,
+            upload_guard: None,
         }
     }
 
+    /// Attaches an upload guard released when the reader (or the sender taking
+    /// it via `into_parts`) is dropped.
+    pub fn set_upload_guard(&mut self, guard: TaskUploadGuard) {
+        self.upload_guard = Some(guard);
+    }
+
     /// Consumes the reader and returns the shared file descriptor, the offset
-    /// of the next unconsumed byte, and the number of bytes left in the range,
+    /// of the next unconsumed byte, the number of bytes left in the range, and
+    /// the upload guard (which the caller must hold until the send completes),
     /// so zero-copy senders like sendfile can transmit the rest of the range
     /// directly from the file descriptor.
-    pub fn into_parts(self) -> (Arc<File>, u64, u64) {
+    pub fn into_parts(mut self) -> (Arc<File>, u64, u64, Option<TaskUploadGuard>) {
         let buffered = (self.filled - self.pos) as u64;
         (
             self.fd.clone(),
             self.offset - buffered,
             self.remaining + buffered,
+            self.upload_guard.take(),
         )
     }
 
@@ -657,7 +671,7 @@ mod tests {
 
             assert_eq!(reader.remaining(), expected_remaining);
 
-            let (parts_fd, offset, remaining) = reader.into_parts();
+            let (parts_fd, offset, remaining, _upload_guard) = reader.into_parts();
             assert!(Arc::ptr_eq(&parts_fd, &fd));
             assert_eq!(offset, expected_offset);
             assert_eq!(remaining, expected_remaining);

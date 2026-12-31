@@ -360,6 +360,13 @@ fn default_gc_policy_page_cache_idle_timeout() -> Duration {
     Duration::from_secs(2_400)
 }
 
+/// Returns the default minimum age since last activity for disk usage eviction,
+/// default is 5 minutes.
+#[inline]
+fn default_gc_policy_min_task_age() -> Duration {
+    Duration::from_secs(300)
+}
+
 /// Returns the default threshold of the disk usage to do gc.
 #[inline]
 fn default_gc_policy_disk_threshold() -> ByteSize {
@@ -1223,6 +1230,18 @@ pub struct Policy {
     )]
     pub disk_threshold: ByteSize,
 
+    /// The minimum age since the last download or upload activity for a task
+    /// to be evicted by disk usage. Tasks active within this window are skipped
+    /// in the first eviction pass so that just-finished or recently served
+    /// tasks are preferred to be kept (for example when other consumers fill up
+    /// a shared disk). This protection is best-effort: only when disk usage
+    /// reaches `diskCriticalThresholdPercent` and skipping recent tasks cannot
+    /// free enough space does a fallback pass evict the least recently active
+    /// recent tasks as well, while tasks with in-flight downloads or uploads
+    /// are always skipped. Set to 0 to disable the first-pass protection.
+    #[serde(default = "default_gc_policy_min_task_age", with = "humantime_serde")]
+    pub min_task_age: Duration,
+
     /// The high threshold percent of the disk usage.
     /// If the disk usage is greater than the threshold, dfdaemon will do gc.
     #[serde(
@@ -1240,6 +1259,16 @@ pub struct Policy {
     )]
     #[validate(range(min = 1, max = 99))]
     pub disk_low_threshold_percent: u8,
+
+    /// The critical threshold percent of the disk usage.
+    /// Only when disk usage reaches this threshold may GC fall back to evicting
+    /// tasks still within `minTaskAge` (to bring usage back below
+    /// `diskHighThresholdPercent`). This prevents a shared disk filled by other
+    /// consumers from triggering the fallback on every GC interval and wiping
+    /// freshly downloaded tasks. Set to 0 to disable the fallback pass.
+    #[serde(default = "default_gc_policy_disk_critical_threshold_percent")]
+    #[validate(range(max = 99))]
+    pub disk_critical_threshold_percent: u8,
 }
 
 /// Implement Default for Policy.
@@ -1251,10 +1280,18 @@ impl Default for Policy {
             persistent_task_ttl: default_gc_policy_persistent_task_ttl(),
             persistent_cache_task_ttl: default_gc_policy_persistent_cache_task_ttl(),
             page_cache_idle_timeout: default_gc_policy_page_cache_idle_timeout(),
+            min_task_age: default_gc_policy_min_task_age(),
             disk_high_threshold_percent: default_gc_policy_disk_high_threshold_percent(),
             disk_low_threshold_percent: default_gc_policy_disk_low_threshold_percent(),
+            disk_critical_threshold_percent: default_gc_policy_disk_critical_threshold_percent(),
         }
     }
+}
+
+/// Returns the default critical threshold percent of the disk usage.
+#[inline]
+fn default_gc_policy_disk_critical_threshold_percent() -> u8 {
+    90
 }
 
 /// The gc configuration for dfdaemon.
@@ -2698,7 +2735,8 @@ mod tests {
                         "pageCacheIdleTimeout": "10m",
                         "diskThreshold": "500GB",
                         "distHighThresholdPercent": 90,
-                        "distLowThresholdPercent": 70
+                        "distLowThresholdPercent": 70,
+                        "diskCriticalThresholdPercent": 95
                     }
                 }"#,
                 |gc| {
@@ -2716,6 +2754,7 @@ mod tests {
                     assert_eq!(gc.policy.disk_threshold, ByteSize::gb(500));
                     assert_eq!(gc.policy.disk_high_threshold_percent, 90);
                     assert_eq!(gc.policy.disk_low_threshold_percent, 70);
+                    assert_eq!(gc.policy.disk_critical_threshold_percent, 95);
                 },
             ),
             (r#"{"policy": {"diskThreshold": null}}"#, |gc| {
@@ -2736,6 +2775,7 @@ mod tests {
                 assert_eq!(gc.policy.disk_threshold, ByteSize::default());
                 assert_eq!(gc.policy.disk_high_threshold_percent, 80);
                 assert_eq!(gc.policy.disk_low_threshold_percent, 60);
+                assert_eq!(gc.policy.disk_critical_threshold_percent, 90);
             }),
         ];
 

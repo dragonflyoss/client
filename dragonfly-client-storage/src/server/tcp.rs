@@ -722,7 +722,7 @@ impl TCPServerHandler {
         writer: &mut OwnedWriteHalf,
     ) -> ClientResult<()> {
         debug!("start to write stream to tcp writer");
-        let (fd, offset, remaining) = reader.into_parts();
+        let (fd, offset, remaining, _upload_guard) = reader.into_parts();
         let sent = sendfile_range(writer.as_ref(), &fd, offset, remaining)
             .await
             .inspect_err(|err| {

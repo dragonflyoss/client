@@ -200,6 +200,12 @@ impl Storage {
         self.metadata.prefetch_task_failed(id)
     }
 
+    /// Marks the task as having an in-flight piece download until the returned
+    /// guard is dropped.
+    pub fn track_task_download(&self, task_id: &str) -> metadata::TaskDownloadGuard {
+        self.metadata.track_task_download(task_id)
+    }
+
     /// Returns the task metadata.
     #[instrument(level = "debug", skip_all)]
     pub fn get_task(&self, id: &str) -> Result<Option<metadata::Task>> {
@@ -1086,8 +1092,10 @@ impl Storage {
         // Start recording the upload of the piece in the page cache.
         self.page_cache.upload_piece_started(piece_id);
 
-        // Start uploading the task.
-        self.metadata.upload_task_started(task_id);
+        // Mark the task as uploading until the returned reader is dropped, so
+        // the task is protected for the whole streaming duration (not just
+        // while opening the piece file).
+        let mut upload_guard = self.metadata.track_task_upload(task_id);
 
         // Return the piece metadata and the content of the piece.
         match self
@@ -1095,16 +1103,12 @@ impl Storage {
             .read_piece(task_id, piece.offset, piece.length, range)
             .await
         {
-            Ok(reader) => {
-                // Finish uploading the task.
-                self.metadata.upload_task_finished(task_id);
+            Ok(mut reader) => {
+                upload_guard.mark_succeeded();
+                reader.set_upload_guard(upload_guard);
                 Ok((piece, reader))
             }
-            Err(err) => {
-                // Failed uploading the task.
-                self.metadata.upload_task_failed(task_id);
-                Err(err)
-            }
+            Err(err) => Err(err),
         }
     }
 
