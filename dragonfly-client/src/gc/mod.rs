@@ -216,8 +216,27 @@ impl GC {
                 * ((usage_percent - self.config.gc.policy.disk_low_threshold_percent) as f64
                     / 100.0);
 
+            // Only when disk usage reaches the critical threshold may GC fall back
+            // to evicting tasks still within `min_task_age`, and then only enough
+            // to bring usage back below the high threshold. On a shared disk (e.g.
+            // colocated with containerd), another consumer can push usage past the
+            // high threshold with a gap far larger than dfdaemon's own cache; without
+            // this gate the fallback would run on every GC interval and wipe freshly
+            // downloaded tasks immediately.
+            let critical_percent = self.config.gc.policy.disk_critical_threshold_percent;
+            let fallback_need_space = (critical_percent > 0 && usage_percent >= critical_percent)
+                .then(|| {
+                    (total_space as f64
+                        * ((usage_percent - self.config.gc.policy.disk_high_threshold_percent)
+                            as f64
+                            / 100.0)) as u64
+                });
+
             // Evict the task by the need evict space.
-            if let Err(err) = self.evict_task_space(need_evict_space as u64).await {
+            if let Err(err) = self
+                .evict_task_space(need_evict_space as u64, fallback_need_space)
+                .await
+            {
                 info!("failed to evict task by disk usage: {}", err);
             }
 
@@ -228,8 +247,16 @@ impl GC {
     }
 
     /// Evicts tasks to free up the given amount of space.
+    ///
+    /// The first pass respects `gc.policy.minTaskAge`. The fallback pass (which
+    /// ignores `minTaskAge`) only runs when `fallback_need_space` is `Some`,
+    /// i.e. disk usage reached `gc.policy.diskCriticalThresholdPercent`.
     #[instrument(skip_all)]
-    async fn evict_task_space(&self, need_evict_space: u64) -> Result<()> {
+    async fn evict_task_space(
+        &self,
+        need_evict_space: u64,
+        fallback_need_space: Option<u64>,
+    ) -> Result<()> {
         let mut tasks = self.storage.get_tasks()?;
         tasks.sort_by_key(|task| task.last_active_at());
 
@@ -246,25 +273,30 @@ impl GC {
             )
             .await?;
 
-        // If respecting min_task_age did not free enough space (e.g. a small
-        // disk filled up by a burst of recent tasks), fall back to evicting the
-        // least recently active recent tasks so the disk does not fill up.
-        // Tasks already evicted by the first pass and tasks with in-flight
-        // downloads or uploads are still skipped.
-        if evicted_space < need_evict_space && !min_task_age.is_zero() {
-            warn!(
-                "evicted {} bytes < needed {} bytes with min task age {:?}, falling back to recent tasks",
-                evicted_space, need_evict_space, min_task_age
-            );
-            evicted_space += self
-                .evict_task_space_pass(
-                    &tasks,
-                    need_evict_space - evicted_space,
-                    Duration::ZERO,
-                    now,
-                    &mut evicted_task_ids,
-                )
-                .await?;
+        // Only under critical disk pressure (e.g. a small disk filled up by a
+        // burst of recent tasks), fall back to evicting the least recently
+        // active recent tasks so the disk does not fill up. Tasks already
+        // evicted by the first pass and tasks with in-flight downloads or
+        // uploads are still skipped.
+        if let Some(fallback_need_space) = fallback_need_space {
+            if evicted_space < fallback_need_space && !min_task_age.is_zero() {
+                warn!(
+                    "disk usage reached critical threshold {}%, evicted {} bytes < needed {} bytes with min task age {:?}, falling back to recent tasks",
+                    self.config.gc.policy.disk_critical_threshold_percent,
+                    evicted_space,
+                    fallback_need_space,
+                    min_task_age
+                );
+                evicted_space += self
+                    .evict_task_space_pass(
+                        &tasks,
+                        fallback_need_space - evicted_space,
+                        Duration::ZERO,
+                        now,
+                        &mut evicted_task_ids,
+                    )
+                    .await?;
+            }
         }
 
         info!("evict total size {}", evicted_space);
@@ -740,7 +772,7 @@ mod tests {
         // Serving a piece to a peer refreshes the task's upload activity.
         let (_piece, _reader) = storage.upload_piece("cold-0", "cold", None).await.unwrap();
 
-        gc.evict_task_space(1024).await.unwrap();
+        gc.evict_task_space(1024, None).await.unwrap();
         assert!(storage.is_task_exists("cold").unwrap());
         assert!(!storage.is_task_exists("hot").unwrap());
         assert!(storage.is_task_exists("served").unwrap());
@@ -756,7 +788,7 @@ mod tests {
 
         // "old" is beyond min_task_age while "recent" is protected in the
         // first pass, so only "old" is evicted.
-        gc.evict_task_space(1024).await.unwrap();
+        gc.evict_task_space(1024, None).await.unwrap();
         assert!(!storage.is_task_exists("old").unwrap());
         assert!(storage.is_task_exists("recent").unwrap());
     }
@@ -767,7 +799,7 @@ mod tests {
         create_finished_task(&storage, "downloading", 1024).await;
 
         let guard = storage.track_task_download("downloading");
-        gc.evict_task_space(1024).await.unwrap();
+        gc.evict_task_space(1024, None).await.unwrap();
         assert!(storage.is_task_exists("downloading").unwrap());
 
         let tasks = storage.get_tasks().unwrap();
@@ -775,7 +807,7 @@ mod tests {
         assert!(storage.is_task_exists("downloading").unwrap());
 
         drop(guard);
-        gc.evict_task_space(1024).await.unwrap();
+        gc.evict_task_space(1024, None).await.unwrap();
         assert!(!storage.is_task_exists("downloading").unwrap());
     }
 
@@ -793,13 +825,13 @@ mod tests {
         let task = storage.get_task("streaming").unwrap().unwrap();
         assert!(task.is_uploading());
 
-        gc.evict_task_space(1024).await.unwrap();
+        gc.evict_task_space(1024, None).await.unwrap();
         assert!(storage.is_task_exists("streaming").unwrap());
 
         drop(reader);
         let task = storage.get_task("streaming").unwrap().unwrap();
         assert!(!task.is_uploading());
-        gc.evict_task_space(1024).await.unwrap();
+        gc.evict_task_space(1024, None).await.unwrap();
         assert!(!storage.is_task_exists("streaming").unwrap());
     }
 
@@ -818,7 +850,7 @@ mod tests {
         // in-flight download, evicts the next least recently active ("older"),
         // and keeps "newer".
         let guard = storage.track_task_download("downloading");
-        gc.evict_task_space(1024).await.unwrap();
+        gc.evict_task_space(1024, Some(1024)).await.unwrap();
         assert!(!storage.is_task_exists("older").unwrap());
         assert!(storage.is_task_exists("newer").unwrap());
         assert!(storage.is_task_exists("downloading").unwrap());
@@ -836,8 +868,28 @@ mod tests {
         // Pass 1 evicts "old" (1024 < 1536 needed). The fallback pass needs 512
         // more bytes and must not re-count "old" (which would satisfy 512 and
         // stop early); it must actually evict "recent".
-        gc.evict_task_space(1536).await.unwrap();
+        gc.evict_task_space(1536, Some(1536)).await.unwrap();
         assert!(!storage.is_task_exists("old").unwrap());
         assert!(!storage.is_task_exists("recent").unwrap());
+    }
+
+    #[tokio::test]
+    async fn evict_task_space_keeps_recent_tasks_when_below_critical_threshold() {
+        let (gc, storage, _temp_dir) =
+            setup_gc(Duration::from_secs(300), Duration::from_secs(3600)).await;
+        create_finished_task(&storage, "just-finished", 1024).await;
+
+        // Shared-disk scenario: another consumer (e.g. containerd) pushes usage
+        // past the high threshold, producing a ~184 GiB target that dfdaemon's
+        // own cache can never satisfy. Because usage is below the critical
+        // threshold (fallback_need_space = None), the fallback pass must not run
+        // and the freshly finished task must survive for min_task_age.
+        let huge_gap = 184 * 1024 * 1024 * 1024;
+        gc.evict_task_space(huge_gap, None).await.unwrap();
+        assert!(storage.is_task_exists("just-finished").unwrap());
+
+        // Under critical disk pressure the fallback pass may evict it.
+        gc.evict_task_space(huge_gap, Some(1024)).await.unwrap();
+        assert!(!storage.is_task_exists("just-finished").unwrap());
     }
 }
