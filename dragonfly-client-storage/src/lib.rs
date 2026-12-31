@@ -218,6 +218,12 @@ impl Storage {
         self.metadata.get_tasks()
     }
 
+    /// Returns the last time the task was used, for least-recently-used
+    /// eviction: see [`metadata::Metadata::last_used_at`].
+    pub fn task_last_used_at(&self, task: &metadata::Task) -> NaiveDateTime {
+        self.metadata.last_used_at(task)
+    }
+
     /// Deletes the task metadatas, task content and piece metadatas.
     #[instrument(level = "debug", skip_all)]
     pub async fn delete_task(&self, id: &str) {
