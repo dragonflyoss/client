@@ -1100,6 +1100,14 @@ pub fn collect_download_task_failure_metrics(typ: i32, tag: &str, app: &str, pri
         .dec();
 }
 
+/// Collects the download task canceled metrics. A download canceled by the client is
+/// neither finished nor failed, it only stops being concurrent.
+pub fn collect_download_task_canceled_metrics(typ: i32, tag: &str, app: &str, priority: &str) {
+    CONCURRENT_DOWNLOAD_TASK_GAUGE
+        .with_label_values(&[typ.to_string().as_str(), tag, app, priority])
+        .dec();
+}
+
 /// Collects the prefetch task started metrics.
 pub fn collect_prefetch_task_started_metrics(typ: i32, tag: &str, app: &str, priority: &str) {
     PREFETCH_TASK_COUNT

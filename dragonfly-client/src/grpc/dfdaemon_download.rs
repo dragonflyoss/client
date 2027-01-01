@@ -52,14 +52,15 @@ use dragonfly_client_metric::{
     collect_delete_host_failure_metrics, collect_delete_host_started_metrics,
     collect_delete_local_task_failure_metrics, collect_delete_local_task_started_metrics,
     collect_delete_task_failure_metrics, collect_delete_task_started_metrics,
-    collect_download_task_blocked_metrics, collect_download_task_failure_metrics,
-    collect_download_task_finished_metrics, collect_download_task_started_metrics,
-    collect_list_local_tasks_failure_metrics, collect_list_local_tasks_started_metrics,
-    collect_list_task_entries_failure_metrics, collect_list_task_entries_started_metrics,
-    collect_stat_local_task_failure_metrics, collect_stat_local_task_started_metrics,
-    collect_stat_task_failure_metrics, collect_stat_task_started_metrics,
-    collect_upload_task_blocked_metrics, collect_upload_task_failure_metrics,
-    collect_upload_task_finished_metrics, collect_upload_task_started_metrics,
+    collect_download_task_blocked_metrics, collect_download_task_canceled_metrics,
+    collect_download_task_failure_metrics, collect_download_task_finished_metrics,
+    collect_download_task_started_metrics, collect_list_local_tasks_failure_metrics,
+    collect_list_local_tasks_started_metrics, collect_list_task_entries_failure_metrics,
+    collect_list_task_entries_started_metrics, collect_stat_local_task_failure_metrics,
+    collect_stat_local_task_started_metrics, collect_stat_task_failure_metrics,
+    collect_stat_task_started_metrics, collect_upload_task_blocked_metrics,
+    collect_upload_task_failure_metrics, collect_upload_task_finished_metrics,
+    collect_upload_task_started_metrics,
 };
 use dragonfly_client_util::{
     digest::{is_blob_digest_url, is_manifest_digest_url, verify_file_digest, Digest},
@@ -628,6 +629,24 @@ impl DfdaemonDownload for DfdaemonDownloadServerHandler {
                                 }
                             }
                         }
+                    }
+                    Err(err @ ClientError::DownloadCanceled) => {
+                        info!("{}", err);
+
+                        // Collect download task canceled metrics.
+                        collect_download_task_canceled_metrics(
+                            download_clone.r#type,
+                            download_clone.tag.clone().unwrap_or_default().as_str(),
+                            download_clone
+                                .application
+                                .clone()
+                                .unwrap_or_default()
+                                .as_str(),
+                            download_clone.priority.to_string().as_str(),
+                        );
+
+                        // Do not mark the task as failed. The finished pieces stay available,
+                        // and other downloads of the same task may still be running.
                     }
                     Err(ClientError::BackendError(err)) => {
                         // Collect download task failure metrics.

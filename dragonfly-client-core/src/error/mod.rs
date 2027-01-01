@@ -90,6 +90,10 @@ pub enum DFError {
     #[error(transparent)]
     DownloadFromParentFailed(DownloadFromParentFailed),
 
+    /// The error when the client stops receiving the download.
+    #[error("download is canceled by the client")]
+    DownloadCanceled,
+
     /// The error when the column family is not found.
     #[error{"column family {0} not found"}]
     ColumnFamilyNotFound(String),

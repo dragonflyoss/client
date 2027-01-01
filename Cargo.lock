@@ -1424,6 +1424,7 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tonic-health",
+ "tonic-prost",
  "tonic-reflection",
  "tower",
  "tracing",

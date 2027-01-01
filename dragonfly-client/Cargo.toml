@@ -113,6 +113,7 @@ jemalloc_pprof = "0.4.2"
 [dev-dependencies]
 tempfile.workspace = true
 mocktail.workspace = true
+tonic-prost = "=0.14.9"
 
 
 [package.metadata.deb.variants.x86_64-unknown-linux-gnu]
